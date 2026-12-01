@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "fase0/**", "fase1/**"]
+    branches: [main, "fase0/**", "fase1/**", "fix/**"]
   pull_request:
     branches: [main]
 
@@ -19,7 +19,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyflakes
       - name: Pyflakes
-        run: pyflakes app main.py config.py tests
+        run: pyflakes app main.py config.py tests scripts
 
   test:
     runs-on: ubuntu-latest

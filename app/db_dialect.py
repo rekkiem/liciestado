@@ -7,7 +7,7 @@ Usados por analytics, routes y bid_analyzer para evitar:
 from __future__ import annotations
 
 from sqlalchemy import String, cast, func
-from sqlalchemy.engine import Engine
+
 from sqlalchemy.sql.elements import ColumnElement
 
 from config import settings

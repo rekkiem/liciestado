@@ -6,9 +6,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-try:
-    import pydantic_settings  # noqa: F401
-except ImportError:  # pragma: no cover
+import importlib.util
+
+if importlib.util.find_spec("pydantic_settings") is None:  # pragma: no cover
     from pydantic import BaseModel
 
     class _BaseSettings(BaseModel):

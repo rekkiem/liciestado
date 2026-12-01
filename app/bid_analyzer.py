@@ -1,9 +1,9 @@
 """app/bid_analyzer.py — Motor estadístico Monte Carlo para análisis de propuestas."""
 from __future__ import annotations
 import math, random, statistics
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, List, Optional
 
 from app.database import get_db
 from app.models import LicitacionSnapshot

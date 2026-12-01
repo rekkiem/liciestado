@@ -8,8 +8,8 @@ import csv
 import io
 import json as _json
 import logging
+import re
 from datetime import datetime as _dt
-from functools import wraps
 
 from flask import (
     Blueprint, abort, flash, jsonify, redirect, render_template,
@@ -22,8 +22,9 @@ from sqlalchemy import func
 from app.analytics import AnalyticsEngine, REGIONES_CHILE
 from app.database import get_db
 from app.models import ReglaUsuario, AlertaGenerada, LicitacionSnapshot
-from app.filter_engine import validar_filtros, FILTROS_VALIDOS, describe_filtros
+from app.filter_engine import validar_filtros, describe_filtros
 from app.scheduler import ejecutar_regla_manualmente
+from app.security import csv_safe
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("dashboard", __name__)
@@ -111,6 +112,37 @@ def regla_editar(regla_id: int):
     return render_template("regla_form.html", form_data=form_data, regla=regla)
 
 
+TIPOS_REGLA_VALIDOS = {"licitacion", "orden_compra"}
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _parse_fecha(v: str):
+    try:
+        return _dt.strptime(v, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+
+
+def _aplicar_filtros_fecha_enr(base_q, f_fd: str, f_fh: str, f_enr: str):
+    """Filtros de fecha de publicación (desde/hasta, inclusivo) y de enriquecimiento."""
+    from datetime import timedelta
+    d = _parse_fecha(f_fd)
+    if d:
+        base_q = base_q.filter(LicitacionSnapshot.fecha_publicacion >= d)
+    h = _parse_fecha(f_fh)
+    if h:
+        base_q = base_q.filter(LicitacionSnapshot.fecha_publicacion < h + timedelta(days=1))
+    if f_enr == "si":
+        base_q = base_q.filter(
+            LicitacionSnapshot.region.isnot(None) | LicitacionSnapshot.monto_clp.isnot(None)
+        )
+    elif f_enr == "no":
+        base_q = base_q.filter(
+            LicitacionSnapshot.region.is_(None) & LicitacionSnapshot.monto_clp.is_(None)
+        )
+    return base_q
+
+
 def _guardar_regla(regla_id):
     nombre = request.form.get("nombre_regla", "").strip()
     tipo = request.form.get("tipo_entidad", "licitacion").strip()
@@ -124,6 +156,20 @@ def _guardar_regla(regla_id):
         return redirect(request.url)
     if not nombre:
         flash("El nombre es obligatorio.", "error")
+        return redirect(request.url)
+    nombre = nombre[:200]
+    if tipo not in TIPOS_REGLA_VALIDOS:
+        flash("Tipo de entidad no soportado.", "error")
+        return redirect(request.url)
+    if not _EMAIL_RE.match(email) or len(email) > 254:
+        flash("Email de destino inválido.", "error")
+        return redirect(request.url)
+    if not isinstance(filtros, dict):
+        flash("Los filtros deben ser un objeto JSON.", "error")
+        return redirect(request.url)
+    errores_f = validar_filtros(filtros)
+    if errores_f:
+        flash("Filtros inválidos: " + "; ".join(errores_f[:3]), "error")
         return redirect(request.url)
     with get_db() as db:
         if regla_id:
@@ -180,15 +226,15 @@ def regla_run(regla_id: int):
         flash("Configura tu ticket de API primero.", "error")
         return redirect(url_for("auth.configuracion"))
     try:
-        stats = ejecutar_regla_manualmente(regla_id, ticket_override=ticket)
+        stats = ejecutar_regla_manualmente(regla_id, ticket_override=ticket, user_id=_u())
         if stats.get("error"):
             flash(stats["error"], "error")
         else:
             n = stats.get("alertas_nuevas", 0)
             flash(f"Regla ejecutada: {n} alertas nuevas (evaluadas {stats.get('entidades_evaluadas', 0)}).", "success")
-    except Exception as e:
+    except Exception:
         logger.exception("Error ejecutando regla %s", regla_id)
-        flash(f"Error al ejecutar: {e}", "error")
+        flash("Error al ejecutar la regla. Revisa los logs del servidor.", "error")
     return redirect(url_for("dashboard.home"))
 
 
@@ -253,7 +299,8 @@ def alerta_detalle(alerta_id: int):
 @login_required
 def licitaciones_browser():
     page = request.args.get("page", 1, type=int)
-    per_page = min(request.args.get("pp", 50, type=int), 200)
+    page = max(1, page)
+    per_page = max(1, min(request.args.get("pp", 50, type=int), 200))
     q = request.args.get("q", "").strip()
     f_tipo = request.args.get("tipo", "").strip()
     f_estado = request.args.get("estado", "").strip()
@@ -294,7 +341,9 @@ def licitaciones_browser():
                 pass
         if f_org:
             base_q = base_q.filter(json_as_text(LicitacionSnapshot.datos, "organismo").ilike(f"%{f_org}%"))
+        base_q = _aplicar_filtros_fecha_enr(base_q, f_fd, f_fh, f_enr)
         orden_map = {
+            "titulo_asc": json_as_text(LicitacionSnapshot.datos, "titulo").asc(),
             "sinc_desc": LicitacionSnapshot.fecha_sincronizacion.desc(),
             "sinc_asc": LicitacionSnapshot.fecha_sincronizacion.asc(),
             "monto_desc": LicitacionSnapshot.monto_clp.desc().nulls_last(),
@@ -334,11 +383,12 @@ def licitaciones_browser():
                 "link": d.get("link_detalle") or "",
                 "enriquecido": s.region is not None or s.monto_clp is not None,
             })
-    qs_base = (
-        f"q={q}&tipo={f_tipo}&estado={f_estado}&region={f_region}"
-        f"&mmin={f_mmin}&mmax={f_mmax}&fd={f_fd}&fh={f_fh}&enr={f_enr}"
-        f"&org={f_org}&pp={per_page}&orden={orden}"
-    )
+    from urllib.parse import urlencode
+    qs_base = urlencode([
+        ("q", q), ("tipo", f_tipo), ("estado", f_estado), ("region", f_region),
+        ("mmin", f_mmin), ("mmax", f_mmax), ("fd", f_fd), ("fh", f_fh), ("enr", f_enr),
+        ("org", f_org), ("pp", per_page), ("orden", orden),
+    ])
     n_filtros = sum(1 for v in [q, f_tipo, f_estado, f_region, f_mmin, f_mmax, f_fd, f_fh, f_enr, f_org] if v)
     return render_template(
         "licitaciones.html", rows=rows, page=page, per_page=per_page,
@@ -371,17 +421,21 @@ def licitaciones_export_csv():
                 LicitacionSnapshot.codigo.ilike(like)
                 | json_as_text(LicitacionSnapshot.datos, "titulo").ilike(like)
             )
+        base_q = _aplicar_filtros_fecha_enr(
+            base_q, request.args.get("fd", "").strip(),
+            request.args.get("fh", "").strip(), request.args.get("enr", "").strip(),
+        )
         snaps = base_q.order_by(LicitacionSnapshot.fecha_sincronizacion.desc()).limit(5000).all()
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["codigo", "tipo", "titulo", "organismo", "estado", "region", "monto_clp", "fecha_publicacion"])
     for s in snaps:
         d = s.datos or {}
-        w.writerow([
+        w.writerow([csv_safe(x) for x in (
             s.codigo, s.tipo, d.get("titulo", ""), d.get("organismo", ""),
             s.estado or "", s.region or "", s.monto_clp or "",
             s.fecha_publicacion.isoformat() if s.fecha_publicacion else "",
-        ])
+        )])
     return Response(
         buf.getvalue(), mimetype="text/csv",
         headers={"Content-Disposition": "attachment; filename=licitaciones.csv"},
@@ -502,8 +556,8 @@ def api_status():
 @login_required
 def api_quota():
     from app.models import ApiQuotaLog
-    from datetime import datetime
-    fecha = datetime.utcnow().strftime("%Y-%m-%d")
+    from app.scheduler import _fecha_hoy
+    fecha = _fecha_hoy()
     with get_db() as db:
         q = db.query(ApiQuotaLog).filter_by(user_id=_u(), fecha=fecha).first()
         usados = q.requests if q else 0
@@ -560,6 +614,5 @@ def admin_user_toggle(user_id: int):
             flash("Usuario no encontrado.", "error")
             return redirect(url_for("dashboard.admin_users"))
         u.activo = not u.activo
-        db.commit()
         flash(f"Usuario {u.email} {'activado' if u.activo else 'desactivado'}.", "success")
     return redirect(url_for("dashboard.admin_users"))

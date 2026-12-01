@@ -2,8 +2,8 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import Session, sessionmaker, joinedload
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, joinedload
 
 from app.models import Base, User, UserConfig, AlertaGenerada, ReglaUsuario
 
@@ -102,7 +102,6 @@ def test_es_pro_trial_vencido(session):
 
 
 def test_migrate_is_admin_on_legacy_users(tmp_path, monkeypatch):
-    import app.database as dbmod
     from sqlalchemy import create_engine, text, inspect as sa_inspect
     url = f"sqlite:///{tmp_path / 'legacy_users.db'}"
     eng = create_engine(url)

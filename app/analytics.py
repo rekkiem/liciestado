@@ -1,7 +1,7 @@
 """app/analytics.py — KPIs y métricas sobre licitaciones_snapshot."""
 from __future__ import annotations
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Dict, List
 from sqlalchemy import func
 from app.database import get_db
 from app.db_dialect import date_trunc_expr, json_as_text

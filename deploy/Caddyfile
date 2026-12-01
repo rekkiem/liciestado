@@ -1,0 +1,15 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode gzip
+	request_body {
+		max_size 2MB
+	}
+	# Caddy añade X-Forwarded-For/Proto; la app usa PROXY_COUNT=1 (ProxyFix).
+	reverse_proxy app:5000 {
+		health_uri /healthz
+		health_interval 30s
+	}
+}

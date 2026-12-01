@@ -50,14 +50,7 @@ mkdir -p logs
 # ── Tests (opcional, saltar con --skip-tests) ──────────────────
 if [[ "$*" != *"--skip-tests"* ]]; then
     info "Ejecutando suite de tests..."
-    python test_mvp.py 2>&1 | tail -10
-fi
-
-# ── Demo data ──────────────────────────────────────────────────
-if [[ "$*" == *"--demo"* ]]; then
-    info "Cargando datos de demostración e iniciando servidor..."
-    python main.py --demo
-    exit 0   # --demo ya arranca el servidor; no continuar
+    python -m pytest -q 2>&1 | tail -10
 fi
 
 # ── Inicializar BD ─────────────────────────────────────────────

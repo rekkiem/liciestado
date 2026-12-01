@@ -1,5 +1,4 @@
 """Tests for app.crypto — F2 regression."""
-import os
 import pytest
 from cryptography.fernet import Fernet
 

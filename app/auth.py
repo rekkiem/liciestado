@@ -11,10 +11,12 @@ Funciones:
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
 import bcrypt
+from sqlalchemy.exc import IntegrityError
 
 from app.database import get_db
 from app.models import User, UserTicket
@@ -25,8 +27,14 @@ logger = logging.getLogger(__name__)
 
 # ── Password ──────────────────────────────────────────────────────────────────
 
+MAX_PASSWORD_BYTES = 72   # límite real de bcrypt; más allá se trunca en silencio
+
+
 def hashear_password(password: str) -> str:
     return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+_DUMMY_HASH = hashear_password("dummy-password-for-timing")
 
 
 def verificar_password(password: str, hash_almacenado: str) -> bool:
@@ -46,25 +54,40 @@ class PasswordDebil(Exception):
     pass
 
 
+class EmailInvalido(Exception):
+    pass
+
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
 def registrar_usuario(email: str, password: str, nombre: str = "") -> User:
     """
     Crea un usuario nuevo. expire_on_commit=False garantiza acceso post-sesión.
     Raises: EmailYaRegistrado, PasswordDebil
     """
     email = email.strip().lower()
+    if not _EMAIL_RE.match(email) or len(email) > 255:
+        raise EmailInvalido("Ingresa un email válido.")
     if len(password) < 8:
         raise PasswordDebil("La contraseña debe tener al menos 8 caracteres.")
-    with get_db() as db:
-        existe = db.query(User).filter_by(email=email).first()
-        if existe:
-            raise EmailYaRegistrado(f"El email {email} ya está registrado.")
-        user = User(
-            email=email, password_hash=hashear_password(password),
-            nombre=nombre.strip() or email.split("@")[0], plan="free",
-        )
-        db.add(user)
-        db.flush()
-        return user   # expire_on_commit=False → seguro fuera de sesión
+    if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise PasswordDebil("La contraseña es demasiado larga (máx. 72 bytes).")
+    try:
+        with get_db() as db:
+            existe = db.query(User).filter_by(email=email).first()
+            if existe:
+                raise EmailYaRegistrado(f"El email {email} ya está registrado.")
+            user = User(
+                email=email, password_hash=hashear_password(password),
+                nombre=(nombre or "").strip()[:120] or email.split("@")[0], plan="free",
+            )
+            db.add(user)
+            db.flush()
+            return user   # expire_on_commit=False → seguro fuera de sesión
+    except IntegrityError:
+        # Carrera: dos registros simultáneos con el mismo email
+        raise EmailYaRegistrado(f"El email {email} ya está registrado.") from None
 
 
 # ── Login ─────────────────────────────────────────────────────────────────────
@@ -78,6 +101,7 @@ def autenticar_usuario(email: str, password: str) -> Optional[User]:
     with get_db() as db:
         user = db.query(User).filter_by(email=email, activo=True).first()
         if not user:
+            verificar_password(password, _DUMMY_HASH)   # igualar tiempo de respuesta
             return None
         if not verificar_password(password, user.password_hash):
             return None
@@ -193,5 +217,7 @@ def cambiar_password(user_id: int, password_actual: str, password_nuevo: str) ->
             return False, "Contraseña actual incorrecta"
         if len(password_nuevo) < 8:
             return False, "La nueva contraseña debe tener al menos 8 caracteres"
+        if len(password_nuevo.encode("utf-8")) > MAX_PASSWORD_BYTES:
+            return False, "La nueva contraseña es demasiado larga (máx. 72 bytes)"
         user.password_hash = hashear_password(password_nuevo)
     return True, "Contraseña actualizada correctamente"

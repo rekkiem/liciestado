@@ -2,7 +2,7 @@
 from __future__ import annotations
 import logging, re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Dict, Optional
 logger = logging.getLogger(__name__)
 
 _LIC_DETAIL_URL = "https://www.mercadopublico.cl/Procurement/Modules/RFB/DetailsAcquisition.aspx?qs={codigo}"

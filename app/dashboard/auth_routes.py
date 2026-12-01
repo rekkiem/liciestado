@@ -13,10 +13,11 @@ from app.auth import (
     registrar_usuario, autenticar_usuario,
     guardar_ticket, validar_ticket_api,
     obtener_ticket_plano, cambiar_password,
-    EmailYaRegistrado, PasswordDebil,
+    EmailYaRegistrado, PasswordDebil, EmailInvalido,
 )
 from app.database import get_db
-from app.models import User, UserTicket
+from app.models import User
+from app.security import check_auth_rate_limit, csv_safe, is_safe_redirect
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("auth", __name__)
@@ -35,8 +36,7 @@ def login():
         return redirect(url_for("dashboard.home"))
 
     if request.method == "POST":
-        from app.security import check_auth_rate_limit
-        check_auth_rate_limit()
+        check_auth_rate_limit("login")
         email    = request.form.get("email", "").strip()
         password = request.form.get("password", "")
         remember = bool(request.form.get("remember"))
@@ -44,7 +44,9 @@ def login():
         user = autenticar_usuario(email, password)
         if user:
             login_user(user, remember=remember)
-            next_url = request.args.get("next") or url_for("dashboard.home")
+            next_url = request.args.get("next")
+            if not is_safe_redirect(next_url):      # anti open-redirect
+                next_url = url_for("dashboard.home")
             flash(f"Bienvenido, {user.nombre or user.email.split('@')[0]}", "success")
             return redirect(next_url)
         else:
@@ -59,6 +61,7 @@ def register():
         return redirect(url_for("dashboard.home"))
 
     if request.method == "POST":
+        check_auth_rate_limit("register")
         email     = request.form.get("email", "").strip()
         password  = request.form.get("password", "")
         password2 = request.form.get("password2", "")
@@ -81,13 +84,13 @@ def register():
             return redirect(url_for("auth.onboarding"))
         except EmailYaRegistrado:
             flash("Ese email ya está registrado.", "error")
-        except PasswordDebil as e:
+        except (PasswordDebil, EmailInvalido) as e:
             flash(str(e), "error")
 
     return render_template("auth/register.html")
 
 
-@bp.route("/logout")
+@bp.route("/logout", methods=["POST"])
 @login_required
 def logout():
     logout_user()
@@ -134,6 +137,7 @@ def configuracion():
 @bp.route("/configuracion/ticket", methods=["POST"])
 @login_required
 def configuracion_ticket():
+    check_auth_rate_limit("ticket")
     ticket = request.form.get("ticket", "").strip()
     if not ticket:
         flash("El ticket no puede estar vacío.", "error")
@@ -277,6 +281,8 @@ def configuracion_webhook():
 def alertas_export_csv():
     import csv, io
     from app.models import AlertaGenerada
+    if not current_user.es_pro:        # "Export CSV de alertas" es feature Pro
+        return render_template("pro_required.html", feature="Export CSV de alertas")
     with get_db() as db:
         alertas = db.query(AlertaGenerada).filter_by(
             user_id=current_user.id).order_by(
@@ -284,10 +290,12 @@ def alertas_export_csv():
         filas = []
         for a in alertas:
             d = a.datos_resumen or {}
-            filas.append([a.entidad_id, d.get("titulo",""), d.get("organismo",""),
-                          d.get("estado",""), d.get("monto_clp",""), d.get("region",""),
-                          d.get("fecha_cierre",""), a.fecha_alerta.strftime("%Y-%m-%d %H:%M") if a.fecha_alerta else "",
-                          a.enviado_email, d.get("link_detalle","")])
+            filas.append([csv_safe(x) for x in (
+                a.entidad_id, d.get("titulo",""), d.get("organismo",""),
+                d.get("estado",""), d.get("monto_clp",""), d.get("region",""),
+                d.get("fecha_cierre",""),
+                a.fecha_alerta.strftime("%Y-%m-%d %H:%M") if a.fecha_alerta else "",
+                a.enviado_email, d.get("link_detalle",""))])
 
     buf = io.StringIO(); buf.write("\ufeff")
     w = csv.writer(buf)

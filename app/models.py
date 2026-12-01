@@ -8,7 +8,7 @@ from typing import Optional
 from flask_login import UserMixin
 from sqlalchemy import (
     Boolean, DateTime, ForeignKey, Index, Integer, JSON, Numeric,
-    String, Text, UniqueConstraint, func,
+    String, Text, UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship, backref

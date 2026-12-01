@@ -17,7 +17,7 @@ from sqlalchemy.pool import StaticPool
 def db_bind():
     from app import database as dbmod
     from app.database import Base
-    import app.models  # noqa: F401
+    __import__("app.models")
 
     engine = create_engine(
         "sqlite://",

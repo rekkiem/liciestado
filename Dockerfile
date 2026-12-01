@@ -15,14 +15,12 @@ RUN pip install --upgrade pip && \
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
 FROM python:3.11-slim AS runtime
 
-LABEL maintainer="tu@email.com"
-LABEL description="MP Alertas — Monitor de Mercado Público con alertas por email"
+LABEL description="LiciEstado — Monitor de Mercado Público con alertas"
 LABEL version="1.0.0"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=5000 \
-    DATABASE_URL=postgresql+psycopg://mp_user:mp_pass@db:5432/mp_alertas \
     TZ=America/Santiago
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -42,9 +40,8 @@ RUN mkdir -p /data /app/logs && \
 
 USER appuser
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD curl -f -u "${DASHBOARD_USER:-admin}:${DASHBOARD_PASS:-admin}" \
-        http://localhost:${PORT:-5000}/ || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD curl -fsS http://localhost:${PORT:-5000}/healthz || exit 1
 
 EXPOSE ${PORT:-5000}
 

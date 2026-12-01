@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
 import sys
 import threading
-from config import settings
+from config import settings, redact_db_url
 from app.database import init_db, get_db
 
 logging.basicConfig(
@@ -42,7 +43,7 @@ def create_admin(email: str, password: str):
 
 def run_server():
     logger.info("=== LiciEstado v1.0 iniciando ===")
-    logger.info("BD: %s", settings.DATABASE_URL)
+    logger.info("BD: %s", redact_db_url(settings.DATABASE_URL))
     logger.info("Scheduler: %02d:%02d (%s)", settings.SCHEDULER_HOUR, settings.SCHEDULER_MINUTE, settings.TIMEZONE)
 
     init_db()
@@ -66,18 +67,32 @@ def run_server():
     app = create_app()
 
     port = int(os.environ.get("PORT", 5000))
-    def _run():
-        app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
-    flask_thread = threading.Thread(target=_run, daemon=True)
-    flask_thread.start()
-    logger.info("Dashboard en http://localhost:%s", os.environ.get("PORT", 5000))
-    logger.info("Landing:    http://localhost:%s/landing", os.environ.get("PORT", 5000))
+    host = os.environ.get("HOST", "0.0.0.0")
+    threads = int(os.environ.get("WEB_THREADS", 8))
 
-    _shutdown.wait()
-    logger.info("Deteniendo scheduler…")
-    from app.scheduler import detener_scheduler
-    detener_scheduler()
-    logger.info("Apagado limpio.")
+    # waitress = servidor WSGI de producción, 1 proceso multi-hilo. Debe ser UN solo
+    # proceso: scheduler, workers de email/outbox y rate limiter viven en memoria.
+    from waitress import create_server
+    server = create_server(app, host=host, port=port, threads=threads, ident="LiciEstado")
+
+    def _stop(signum, _frame):
+        logger.info("Señal %s recibida, apagando…", signum)
+        _shutdown.set()
+        raise KeyboardInterrupt  # waitress la captura en run() y cierra limpio
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    logger.info("Dashboard escuchando en %s:%s (threads=%s)", host, port, threads)
+    try:
+        server.run()
+    finally:
+        logger.info("Deteniendo scheduler y workers…")
+        from app.scheduler import detener_scheduler
+        detener_scheduler()
+        from app.email_service import detener_worker
+        detener_worker(timeout=5)
+        logger.info("Apagado limpio.")
 
 
 def main():

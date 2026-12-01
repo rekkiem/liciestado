@@ -4,7 +4,7 @@ app/scheduler.py — Scheduler multi-tenant con webhooks, digest y quota trackin
 from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -22,8 +22,20 @@ logger = logging.getLogger(__name__)
 _scheduler: Optional[BackgroundScheduler] = None
 
 
+def _utcnow() -> datetime:
+    """UTC naive (las columnas DateTime guardan UTC sin tz)."""
+    from datetime import timezone
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _fecha_hoy() -> str:
+    """Fecha de cuota según zona horaria de negocio (Chile), igual que api_client."""
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo(settings.TIMEZONE)).strftime("%Y-%m-%d")
+
+
 def _incrementar_quota(user_id: int, n: int = 1):
-    fecha = datetime.utcnow().strftime("%Y-%m-%d")
+    fecha = _fecha_hoy()
     with get_db() as db:
         q = db.query(ApiQuotaLog).filter_by(user_id=user_id, fecha=fecha).first()
         if q:
@@ -33,7 +45,7 @@ def _incrementar_quota(user_id: int, n: int = 1):
 
 
 def _quota_disponible(user_id: int) -> int:
-    fecha = datetime.utcnow().strftime("%Y-%m-%d")
+    fecha = _fecha_hoy()
     with get_db() as db:
         q = db.query(ApiQuotaLog).filter_by(user_id=user_id, fecha=fecha).first()
         usados = q.requests if q else 0
@@ -132,7 +144,7 @@ def _sincronizar_tipo(tipo: str, ticket: str, user_id: int, dias: int = 1) -> Li
 def _evaluar_reglas_sobre_entidades(reglas, entidades, user_id, notif_mode="digest") -> Dict:
     from app.webhook_service import encolar_webhook
     alertas_nuevas = 0
-    cutoff = datetime.utcnow() - timedelta(days=settings.ALERT_DEDUP_DAYS)
+    cutoff = _utcnow() - timedelta(days=settings.ALERT_DEDUP_DAYS)
 
     webhook_url = None
     with get_db() as db:
@@ -177,7 +189,7 @@ def _evaluar_reglas_sobre_entidades(reglas, entidades, user_id, notif_mode="dige
                         alerta_id=alerta.id, user_id=user_id,
                     )
 
-            regla.fecha_ultima_ejecucion = datetime.utcnow()
+            regla.fecha_ultima_ejecucion = _utcnow()
 
     return {"alertas_nuevas": alertas_nuevas}
 
@@ -195,7 +207,7 @@ def _ciclo_usuario(user: User, ticket: str) -> Dict:
 
     tipos = {r.tipo_entidad for r in reglas} - {"compra_agil"}
     todas: Dict[str, List[Dict]] = {}
-    cutoff_sinc = datetime.utcnow() - timedelta(hours=2)
+    cutoff_sinc = _utcnow() - timedelta(hours=2)
 
     for tipo in tipos:
         with get_db() as db:
@@ -218,7 +230,7 @@ def _ciclo_usuario(user: User, ticket: str) -> Dict:
         total_alertas += stats["alertas_nuevas"]
 
     if notif_mode == "digest" and total_alertas > 0:
-        cutoff_hoy = datetime.utcnow() - timedelta(hours=1)
+        cutoff_hoy = _utcnow() - timedelta(hours=1)
         with get_db() as db:
             alertas_hoy = db.query(AlertaGenerada).filter(
                 AlertaGenerada.user_id == user.id,
@@ -265,9 +277,17 @@ def ejecutar_ciclo_completo() -> Dict:
     return stats
 
 
-def ejecutar_regla_manualmente(regla_id: int, ticket_override: Optional[str] = None) -> Dict:
+def ejecutar_regla_manualmente(
+    regla_id: int,
+    ticket_override: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> Dict:
+    """Ejecuta una regla. Si se pasa user_id, la regla DEBE pertenecerle (anti-IDOR)."""
     with get_db() as db:
-        regla = db.query(ReglaUsuario).filter_by(id=regla_id).first()
+        q = db.query(ReglaUsuario).filter_by(id=regla_id)
+        if user_id is not None:
+            q = q.filter_by(user_id=user_id)
+        regla = q.first()
         if not regla:
             return {"error": "Regla no encontrada"}
         ticket = ticket_override

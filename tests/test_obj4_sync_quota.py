@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-from unittest.mock import MagicMock, patch
 
 os.environ["DATABASE_URL"] = "sqlite://"
 os.environ.setdefault("SECRET_KEY", "test-secret-key-at-least-32-chars-long")
@@ -17,7 +16,7 @@ from sqlalchemy.pool import StaticPool
 def db_bind():
     from app import database as dbmod
     from app.database import Base
-    import app.models  # noqa: F401
+    __import__("app.models")
 
     engine = create_engine(
         "sqlite://",

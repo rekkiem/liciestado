@@ -2,7 +2,7 @@
 from __future__ import annotations
 import logging
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Dict, List
 logger = logging.getLogger(__name__)
 
 class FiltroInvalidoError(Exception): pass

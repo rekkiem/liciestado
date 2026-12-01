@@ -32,7 +32,7 @@ def app():
     _reset_db_modules()
 
     from app.database import Base
-    import app.models  # noqa: F401
+    __import__("app.models")
     import app.database as dbmod
 
     engine = create_engine(

@@ -6,7 +6,7 @@ y muestra la estructura exacta de los datos que retorna.
 
 Uso: python scripts/diagnostico.py
 """
-import sys, os, json
+import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from dotenv import load_dotenv

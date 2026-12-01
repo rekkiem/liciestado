@@ -28,6 +28,12 @@ Mergeado a `main` (PR #1, 2026-10-12).
 
 ---
 
+## Producción en Vultr
+
+Guía completa: [`docs/VULTR.md`](docs/VULTR.md) (Docker Compose + Caddy/TLS + Postgres, backups y checklist).
+
+---
+
 ## Inicio rápido
 
 ### 1. Prerrequisitos

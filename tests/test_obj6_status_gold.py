@@ -19,7 +19,7 @@ from werkzeug.security import generate_password_hash
 def app_client():
     from app import database as dbmod
     from app.database import Base
-    import app.models  # noqa: F401
+    __import__("app.models")
 
     engine = create_engine(
         "sqlite://",

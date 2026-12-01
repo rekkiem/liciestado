@@ -1,0 +1,77 @@
+# ── LiciEstado — producción (Vultr) ──────────────────────────────────────────
+# Uso (ver docs/VULTR.md):
+#   cp .env.production.example .env.production   # completar valores
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+#
+# Solo Caddy publica puertos (80/443, TLS automático Let's Encrypt).
+# Postgres y la app NO se exponen al host.
+
+services:
+  app:
+    build:
+      context: .
+      target: runtime
+    container_name: liciestado_app
+    restart: unless-stopped
+    env_file: .env.production
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-liciestado}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-liciestado}
+      TZ: America/Santiago
+    expose:
+      - "5000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5000/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    stop_grace_period: 20s
+    logging:
+      driver: "json-file"
+      options: {max-size: "10m", max-file: "5"}
+
+  db:
+    image: postgres:16-alpine
+    container_name: liciestado_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-liciestado}
+      POSTGRES_USER: ${POSTGRES_USER:-liciestado}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD en .env.production}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-liciestado} -d ${POSTGRES_DB:-liciestado}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options: {max-size: "5m", max-file: "3"}
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: liciestado_caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?define DOMAIN en .env.production}
+      ACME_EMAIL: ${ACME_EMAIL:?define ACME_EMAIL en .env.production}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  pg_data:
+  caddy_data:
+  caddy_config:

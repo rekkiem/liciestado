@@ -1,6 +1,7 @@
 """app/database.py — SQLAlchemy engine, session y migraciones SQLite-safe."""
 from __future__ import annotations
 
+import importlib
 import logging
 from contextlib import contextmanager
 from typing import Generator
@@ -93,8 +94,8 @@ def init_db():
     - SQLite vacío: create_all + stamp baseline (o upgrade si no hay tablas).
     - SQLite legacy: migraciones _migrate_* → stamp baseline si no hay alembic_version.
     """
-    from app import models  # noqa: F401
-    from sqlalchemy import inspect, text
+    importlib.import_module("app.models")  # registra tablas en Base.metadata
+    from sqlalchemy import inspect
 
     is_sqlite = settings.DATABASE_URL.startswith("sqlite")
     insp = inspect(engine)

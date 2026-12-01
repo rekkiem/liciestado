@@ -249,9 +249,12 @@ label { font-size: 12px; color: var(--text-muted); font-weight: 500; }
   </div>
 
   <div style="margin-top:16px;padding:0 10px">
-    <a class="nav-item" href="/logout" style="color:var(--danger)">
-      <span class="nav-icon">🚪</span> Salir
-    </a>
+    <form method="post" action="/logout" style="margin:0">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button type="submit" class="nav-item" style="color:var(--danger);background:none;border:0;width:100%;text-align:left;font:inherit;cursor:pointer">
+        <span class="nav-icon">🚪</span> Salir
+      </button>
+    </form>
   </div>
 </aside>
 

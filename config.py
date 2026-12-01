@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     SMTP_FROM: str = ""
     SMTP_USE_TLS: bool = True
 
+    # Legado (auth básica pre-multitenant). Ya no se usa; se conserva para que
+    # un .env antiguo no falle. No se exige en producción.
     DASHBOARD_USER: str = "admin"
     DASHBOARD_PASS: str = "admin"
     SECRET_KEY: str = "cambia-esto-en-produccion"
@@ -38,8 +40,12 @@ class Settings(BaseSettings):
     APP_BASE_URL: str = "http://localhost:5000"
     PROXY_COUNT: int = 1
     WEBHOOK_HMAC_SECRET: str = ""
-    LOGIN_RATE_LIMIT: int = 20
+    LOGIN_RATE_LIMIT: int = 10
     LOGIN_RATE_WINDOW_SEC: int = 300
+
+    # Cookies de sesión. None = automático (Secure solo en production).
+    # Pon COOKIE_SECURE=false SOLO si pruebas por HTTP plano (sin dominio/TLS).
+    COOKIE_SECURE: Optional[bool] = None
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
@@ -54,5 +60,25 @@ class Settings(BaseSettings):
             raise ValueError("API_RATE_PER_DAY debe ser >= 1")
         return v
 
+    @property
+    def is_production(self) -> bool:
+        return (self.APP_ENV or "").strip().lower() in {"production", "prod"}
+
+    @property
+    def cookie_secure(self) -> bool:
+        if self.COOKIE_SECURE is not None:
+            return bool(self.COOKIE_SECURE)
+        return self.is_production
+
 
 settings = Settings()
+
+
+def redact_db_url(url: str) -> str:
+    """Oculta la contraseña de una URL SQLAlchemy para logs."""
+    try:
+        from sqlalchemy.engine import make_url
+
+        return make_url(url).render_as_string(hide_password=True)
+    except Exception:
+        return "<db-url>"

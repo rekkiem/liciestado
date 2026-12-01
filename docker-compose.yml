@@ -1,5 +1,3 @@
-version: "3.9"
-
 # ── LiciEstado — docker-compose.yml ──────────────────────────────────────────
 # Uso:
 #   docker compose up -d                 # Postgres (default) + app
@@ -37,9 +35,7 @@ services:
         required: false
 
     healthcheck:
-      test: ["CMD", "curl", "-f", "-u",
-             "${DASHBOARD_USER:-admin}:${DASHBOARD_PASS:-admin}",
-             "http://localhost:5000/"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:5000/healthz"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -65,7 +61,7 @@ services:
       - pg_data:/var/lib/postgresql/data
 
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"   # solo loopback (dev)
 
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mp_user} -d ${POSTGRES_DB:-mp_alertas}"]

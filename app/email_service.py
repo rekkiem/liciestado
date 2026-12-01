@@ -1,6 +1,7 @@
 """app/email_service.py — Cola de emails; alerta/digest van por outbox (Obj3)."""
 from __future__ import annotations
 import logging, queue, smtplib, threading
+from html import escape as _esc
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import List, Dict
@@ -10,8 +11,20 @@ logger = logging.getLogger(__name__)
 _email_queue: queue.Queue = queue.Queue()
 _worker_thread: threading.Thread | None = None
 
+class EmailSendError(RuntimeError):
+    """El SMTP rechazó/ no pudo entregar el correo. El outbox debe reintentar."""
+
+
+def _safe_link(url) -> str:
+    """Solo http(s); cualquier otra cosa (javascript:, data:) se neutraliza."""
+    u = str(url or "").strip()
+    return _esc(u, quote=True) if u.lower().startswith(("http://", "https://")) else "#"
+
+
 def _crear_smtp():
-    if settings.SMTP_USE_TLS:
+    if int(settings.SMTP_PORT) == 465:
+        smtp = smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, timeout=30)
+    elif settings.SMTP_USE_TLS:
         smtp = smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=30)
         smtp.starttls()
     else:
@@ -38,12 +51,13 @@ def _html_alerta(regla_nombre: str, entidad: Dict) -> str:
         if entidad.get("monto_clp")
         else dash
     )
-    link = entidad.get("link_detalle", "#")
-    titulo = entidad.get("titulo") or "Sin t\u00edtulo"
-    codigo = entidad.get("codigo") or dash
-    organismo = entidad.get("organismo") or dash
-    estado = entidad.get("estado") or dash
-    fecha_cierre = entidad.get("fecha_cierre") or dash
+    link = _safe_link(entidad.get("link_detalle"))
+    titulo = _esc(str(entidad.get("titulo") or "Sin t\u00edtulo"))
+    codigo = _esc(str(entidad.get("codigo") or dash))
+    organismo = _esc(str(entidad.get("organismo") or dash))
+    estado = _esc(str(entidad.get("estado") or dash))
+    fecha_cierre = _esc(str(entidad.get("fecha_cierre") or dash))
+    regla_nombre = _esc(str(regla_nombre))
     return (
         '<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;background:#f5f5f5;padding:20px">'
         '<div style="background:#07090f;border-radius:8px;padding:24px;color:#e6edf3">'
@@ -100,6 +114,7 @@ def _procesar_alerta(item: Dict):
     ok = _enviar_raw(msg, item["destinatarios"])
     if ok: logger.info("Email enviado: %s \u2192 %s", item["regla_nombre"], item["destinatarios"])
     else:  logger.error("Fallo env\u00edo email para regla: %s", item["regla_nombre"])
+    return ok
 
 def _procesar_resumen_admin(item: Dict):
     stats = item["stats"]
@@ -114,7 +129,7 @@ def _procesar_resumen_admin(item: Dict):
     msg["From"] = settings.SMTP_FROM or settings.SMTP_USER
     msg["To"]   = ", ".join(item["destinatarios"])
     msg.attach(MIMEText(body, "html"))
-    _enviar_raw(msg, item["destinatarios"])
+    return _enviar_raw(msg, item["destinatarios"])
 
 def _worker_loop():
     logger.info("Worker de correos arrancado (thread id=%d).", threading.get_ident())
@@ -139,7 +154,6 @@ def iniciar_worker():
     _worker_thread.start()
 
 def detener_worker(timeout=10):
-    global _worker_thread
     if _worker_thread and _worker_thread.is_alive():
         _email_queue.put(None)
         _worker_thread.join(timeout=timeout)
@@ -154,9 +168,9 @@ def _html_digest(alertas: list) -> str:
             monto = a["datos"].get("monto_clp")
         monto_str = f"${monto:,.0f}" if monto else dash
         d = a.get("datos") if isinstance(a.get("datos"), dict) else {}
-        titulo = (a.get("titulo") or d.get("titulo") or dash)[:80]
-        regla = a.get("regla") or dash
-        link = a.get("link_detalle") or d.get("link_detalle") or "#"
+        titulo = _esc(str(a.get("titulo") or d.get("titulo") or dash)[:80])
+        regla = _esc(str(a.get("regla") or dash))
+        link = _safe_link(a.get("link_detalle") or d.get("link_detalle"))
         filas_parts.append(
             "<tr>"
             f'<td style="padding:8px 10px;border-bottom:1px solid #eee;font-size:12px">{regla}</td>'
@@ -210,7 +224,7 @@ def encolar_digest(email_destino: str, alertas: list,
 def _procesar_digest(item: dict):
     alertas = item.get("alertas", [])
     if not alertas:
-        return
+        return True
     msg = MIMEMultipart("alternative")
     msg["Subject"] = f"[LiciEstado] {len(alertas)} nueva(s) oportunidad(es) hoy"
     msg["From"]    = settings.SMTP_FROM or settings.SMTP_USER
@@ -219,6 +233,7 @@ def _procesar_digest(item: dict):
     ok = _enviar_raw(msg, [item["email_destino"]])
     if ok:
         logger.info("Digest enviado a %s (%d alertas)", item["email_destino"], len(alertas))
+    return ok
 
 
 def enviar_payload_email(destino: str, payload: dict) -> None:
@@ -226,14 +241,17 @@ def enviar_payload_email(destino: str, payload: dict) -> None:
     tipo = (payload or {}).get("tipo") or "alerta"
     if tipo == "digest":
         item = {"tipo": "digest", "email_destino": destino, "alertas": payload.get("alertas") or []}
-        _procesar_digest(item)
+        if not _procesar_digest(item):
+            raise EmailSendError(f"SMTP fall\u00f3 (digest) para {destino}")
         return
     if tipo == "alerta":
         entidad = payload.get("entidad") or {}
         regla = payload.get("regla") or "Alerta"
-        _procesar_alerta({"tipo": "alerta", "regla_nombre": regla, "entidad": entidad, "destinatarios": [destino]})
+        if not _procesar_alerta({"tipo": "alerta", "regla_nombre": regla, "entidad": entidad, "destinatarios": [destino]}):
+            raise EmailSendError(f"SMTP fall\u00f3 (alerta) para {destino}")
         return
     if tipo == "resumen_admin":
-        _procesar_resumen_admin({"stats": payload.get("stats") or {}, "destinatarios": [destino]})
+        if not _procesar_resumen_admin({"stats": payload.get("stats") or {}, "destinatarios": [destino]}):
+            raise EmailSendError(f"SMTP fall\u00f3 (resumen_admin) para {destino}")
         return
     raise RuntimeError(f"payload email tipo desconocido: {tipo}")

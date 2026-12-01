@@ -24,6 +24,17 @@ def create_app() -> Flask:
     app.config["SECRET_KEY"] = settings.SECRET_KEY
     app.config["WTF_CSRF_ENABLED"] = not app.config.get("TESTING", False)
     app.config["WTF_CSRF_TIME_LIMIT"] = 3600
+    # Cookies de sesión / "recordarme" endurecidas
+    secure = settings.cookie_secure
+    app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=secure,
+        REMEMBER_COOKIE_HTTPONLY=True,
+        REMEMBER_COOKIE_SAMESITE="Lax",
+        REMEMBER_COOKIE_SECURE=secure,
+        MAX_CONTENT_LENGTH=1 * 1024 * 1024,
+    )
 
     from app.security import csrf, add_security_headers
     csrf.init_app(app)
@@ -52,6 +63,8 @@ def create_app() -> Flask:
             return redirect(url_for("dashboard.home"))
         return redirect(url_for("auth.landing"))
 
+    _register_error_handlers(app)
+
     @app.route("/healthz")
     def healthz():
         """Obj6: liveness sin auth. 200 si la app responde; 503 si BD no responde."""
@@ -62,7 +75,40 @@ def create_app() -> Flask:
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
             return jsonify({"status": "ok"}), 200
-        except Exception as e:
-            return jsonify({"status": "error", "detail": str(e)[:200]}), 503
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("healthz: la BD no responde")
+            return jsonify({"status": "error"}), 503  # sin detalle (no filtrar internals)
 
     return app
+
+
+def _register_error_handlers(app: Flask) -> None:
+    """Respuestas JSON para /api/*, texto simple para el resto; nunca stack traces."""
+    import logging
+    from flask import jsonify, request
+    from flask_wtf.csrf import CSRFError
+
+    log = logging.getLogger(__name__)
+
+    def _resp(code: int, msg: str):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": msg}), code
+        return msg, code
+
+    @app.errorhandler(CSRFError)
+    def _csrf(e):
+        return _resp(400, "Sesión expirada o formulario inválido. Recarga la página e intenta de nuevo.")
+
+    @app.errorhandler(404)
+    def _404(e):
+        return _resp(404, "No encontrado")
+
+    @app.errorhandler(429)
+    def _429(e):
+        return _resp(429, "Demasiados intentos. Espera unos minutos e intenta de nuevo.")
+
+    @app.errorhandler(500)
+    def _500(e):
+        log.exception("Error 500 no controlado")
+        return _resp(500, "Error interno del servidor")

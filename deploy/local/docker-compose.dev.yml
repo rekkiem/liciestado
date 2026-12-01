@@ -11,4 +11,4 @@ services:
     environment:
       FLASK_DEBUG: "1"
       DATABASE_URL: sqlite:////data/dev.db
-    command: ["python", "main.py", "--demo"]
+    command: ["python", "main.py"]

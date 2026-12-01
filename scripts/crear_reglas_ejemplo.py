@@ -4,14 +4,15 @@ scripts/crear_reglas_ejemplo.py
 Crea reglas de alerta reales y útiles para Chile.
 Edítalas según tu caso de uso antes de correr.
 
-Uso: python scripts/crear_reglas_ejemplo.py
+Uso: python scripts/crear_reglas_ejemplo.py usuario@dominio.cl
+Las reglas se asignan a ese usuario (debe existir: regístralo o usa main.py --create-admin).
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from dotenv import load_dotenv; load_dotenv()
 
 from app.database import init_db, get_db
-from app.models import ReglaUsuario
+from app.models import ReglaUsuario, User
 
 # ══════════════════════════════════════════════════════════════
 # EDITA AQUÍ: tu email de destino
@@ -89,31 +90,27 @@ REGLAS = [
             "monto_min":   500_000,
         },
     },
-    # ── Compra Ágil ─────────────────────────────────────────────
-    {
-        "nombre_regla":  "Compra Ágil TI <$3M (oportunidades rápidas)",
-        "tipo_entidad":  "compra_agil",
-        "email_destino": MI_EMAIL,
-        "filtros": {
-            "titulo_contains":   "software",
-            "monto_max":         3_000_000,
-        },
-    },
 ]
 
 def main():
     GREEN = "\033[92m"; YELLOW = "\033[93m"; NC = "\033[0m"
     print(f"\n── Creando {len(REGLAS)} reglas de alerta ──\n")
+    if len(sys.argv) != 2:
+        sys.exit("Uso: python scripts/crear_reglas_ejemplo.py usuario@dominio.cl")
     init_db()
 
     creadas = 0
     with get_db() as db:
-        existentes = {r.nombre_regla for r in db.query(ReglaUsuario).all()}
+        user = db.query(User).filter_by(email=sys.argv[1].strip().lower()).first()
+        if not user:
+            sys.exit(f"Usuario no encontrado: {sys.argv[1]}")
+        existentes = {r.nombre_regla for r in db.query(ReglaUsuario).filter_by(user_id=user.id).all()}
         for r in REGLAS:
             if r["nombre_regla"] in existentes:
                 print(f"  {YELLOW}SKIP{NC} (ya existe): {r['nombre_regla']}")
                 continue
             regla = ReglaUsuario(
+                user_id       = user.id,
                 nombre_regla  = r["nombre_regla"],
                 activa        = True,
                 tipo_entidad  = r["tipo_entidad"],
@@ -128,9 +125,9 @@ def main():
             print()
 
     print(f"  Resultado: {creadas} reglas nuevas / {len(REGLAS)} totales")
-    print(f"\n  Próximo paso:")
-    print(f"    python main.py --once    → ejecutar ciclo real ahora")
-    print(f"    o abre el dashboard y usa el botón ▶ en cada regla\n")
+    print("\n  Próximo paso:")
+    print("    python main.py --once    → ejecutar ciclo real ahora")
+    print("    o abre el dashboard y usa el botón ▶ en cada regla\n")
 
 if __name__ == "__main__":
     main()

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib
-import os
 import sys
 
 import pytest
@@ -16,8 +15,7 @@ def _reload_crypto(monkeypatch, *, fernet_key: str, app_env: str, database_url: 
     for mod in ("config", "app.crypto"):
         if mod in sys.modules:
             del sys.modules[mod]
-    import config  # noqa: F401
-    importlib.reload(sys.modules.get("config") or importlib.import_module("config"))
+    importlib.import_module("config")
     crypto = importlib.import_module("app.crypto")
     return importlib.reload(crypto)
 

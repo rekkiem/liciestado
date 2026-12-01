@@ -1,0 +1,254 @@
+"""Hardening MVP: open-redirect, IDOR, rate limit, CSV injection, email escaping,
+password/email validation, cookies, logout POST, healthz sin detalle."""
+from __future__ import annotations
+
+import pytest
+
+
+@pytest.fixture()
+def app(monkeypatch):
+    """App Flask sobre SQLite en memoria. No borra módulos: parchea engine/SessionLocal
+    y, al terminar, purga los módulos que capturaron esa sesión (aísla del resto de la suite)."""
+    import sys
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    import app.database as dbmod
+    __import__("app.models")
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+
+    @event.listens_for(engine, "connect")
+    def _fk(conn, _):
+        cur = conn.cursor(); cur.execute("PRAGMA foreign_keys=ON"); cur.close()
+
+    dbmod.Base.metadata.create_all(bind=engine)
+    monkeypatch.setattr(dbmod, "engine", engine)
+    monkeypatch.setattr(dbmod, "SessionLocal", sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False))
+    from app.dashboard import create_app
+    application = create_app()
+    application.config["TESTING"] = True
+    application.config["WTF_CSRF_ENABLED"] = False
+    yield application
+    engine.dispose()
+    for name in [m for m in sys.modules if m.startswith(("app.dashboard", "app.scheduler", "app.auth"))]:
+        del sys.modules[name]
+
+
+def _mk_user(email, plan="pro", admin=False):
+    from app.database import SessionLocal
+    from app.auth import hashear_password
+    from app.models import User
+    with SessionLocal() as db:
+        u = User(email=email, password_hash=hashear_password("pass12345"),
+                 plan=plan, activo=True, is_admin=admin)
+        db.add(u)
+        db.commit()
+        return u.id
+
+
+def _login(c, email):
+    return c.post("/login", data={"email": email, "password": "pass12345"})
+
+
+# ── Redirects ─────────────────────────────────────────────────
+@pytest.mark.parametrize("target,ok", [
+    ("/reglas", True), ("/a?b=1", True),
+    ("//evil.com", False), ("https://evil.com", False), ("/\\evil.com", False),
+    ("javascript:alert(1)", False), ("", False), (None, False),
+])
+def test_is_safe_redirect(target, ok):
+    from app.security import is_safe_redirect
+    assert is_safe_redirect(target) is ok
+
+
+def test_login_ignores_open_redirect(app):
+    _mk_user("a@test.com")
+    c = app.test_client()
+    r = c.post("/login?next=//evil.com", data={"email": "a@test.com", "password": "pass12345"})
+    assert r.status_code == 302
+    assert "evil.com" not in r.headers["Location"]
+
+
+# ── Logout solo POST ──────────────────────────────────────────
+def test_logout_requires_post(app):
+    _mk_user("b@test.com")
+    c = app.test_client()
+    _login(c, "b@test.com")
+    assert c.get("/logout").status_code == 405
+    assert c.post("/logout").status_code == 302
+
+
+# ── IDOR: ejecutar regla ajena ────────────────────────────────
+def test_run_rule_of_other_user_is_rejected(app):
+    from app.database import SessionLocal
+    from app.models import ReglaUsuario
+    from app.scheduler import ejecutar_regla_manualmente
+    owner = _mk_user("owner@test.com")
+    other = _mk_user("other@test.com")
+    with SessionLocal() as db:
+        r = ReglaUsuario(user_id=owner, nombre_regla="r", tipo_entidad="licitacion",
+                         filtros={}, email_destino="owner@test.com", activa=True)
+        db.add(r); db.commit(); rid = r.id
+    res = ejecutar_regla_manualmente(rid, ticket_override="X", user_id=other)
+    assert res == {"error": "Regla no encontrada"}
+
+
+# ── Rate limit ────────────────────────────────────────────────
+def test_register_rate_limited(app):
+    from app.security import reset_rate_limits
+    reset_rate_limits()
+    c = app.test_client()
+    codes = [c.post("/register", data={"email": f"x{i}@t.com", "password": "short", "password2": "short"}).status_code
+             for i in range(15)]
+    assert 429 in codes
+    reset_rate_limits()
+
+
+# ── Validación de credenciales ────────────────────────────────
+def test_register_invalid_email_and_long_password(app):
+    from app.auth import registrar_usuario, EmailInvalido, PasswordDebil
+    with pytest.raises(EmailInvalido):
+        registrar_usuario("no-es-email", "Password123!", "x")
+    with pytest.raises(PasswordDebil):
+        registrar_usuario("ok@test.com", "a" * 100, "x")
+
+
+def test_register_route_invalid_email_is_not_500(app):
+    from app.security import reset_rate_limits
+    reset_rate_limits()
+    c = app.test_client()
+    r = c.post("/register", data={"email": "nope", "password": "Password123!", "password2": "Password123!"})
+    assert r.status_code in (200, 302)
+
+
+# ── CSV formula injection ─────────────────────────────────────
+@pytest.mark.parametrize("raw,expected", [
+    ("=HYPERLINK(\"http://x\")", "'=HYPERLINK(\"http://x\")"),
+    ("+1+1", "'+1+1"), ("-2", "'-2"), ("@SUM(A1)", "'@SUM(A1)"),
+    ("normal", "normal"), (None, None), (123, 123),
+])
+def test_csv_safe(raw, expected):
+    from app.security import csv_safe
+    assert csv_safe(raw) == expected
+
+
+def test_export_csv_escapes_formulas(app):
+    from app.database import SessionLocal
+    from app.models import LicitacionSnapshot
+    _mk_user("csv@test.com")
+    with SessionLocal() as db:
+        db.add(LicitacionSnapshot(codigo="1-L1", tipo="licitacion",
+                                  datos={"titulo": "=cmd|' /C calc'!A0", "organismo": "Org"}))
+        db.commit()
+    c = app.test_client()
+    _login(c, "csv@test.com")
+    body = c.get("/licitaciones/export.csv").get_data(as_text=True)
+    assert "'=cmd" in body
+    assert ",=cmd" not in body
+
+
+# ── Email HTML escaping ───────────────────────────────────────
+def test_email_html_is_escaped():
+    from app.email_service import _html_alerta, _html_digest
+    ent = {"titulo": "<script>alert(1)</script>", "organismo": "<b>x</b>",
+           "link_detalle": "javascript:alert(1)"}
+    html = _html_alerta("<img src=x onerror=1>", ent)
+    assert "<script>" not in html and "<img src=x" not in html
+    assert 'href="javascript:' not in html
+    d = _html_digest([{"titulo": "<script>x</script>", "regla": "<i>", "link_detalle": "data:text/html,x"}])
+    assert "<script>" not in d and "data:text" not in d
+
+
+def test_smtp_failure_makes_outbox_retry(monkeypatch):
+    from app import email_service as es
+    monkeypatch.setattr(es, "_enviar_raw", lambda *a, **k: False)
+    with pytest.raises(es.EmailSendError):
+        es.enviar_payload_email("a@test.com", {"tipo": "alerta", "regla": "r", "entidad": {"titulo": "t"}})
+
+
+# ── Filtros y orden de /licitaciones ──────────────────────────
+def test_licitaciones_filters_and_title_sort(app):
+    from datetime import datetime
+    from app.database import SessionLocal
+    from app.models import LicitacionSnapshot
+    _mk_user("f@test.com")
+    with SessionLocal() as db:
+        db.add_all([
+            LicitacionSnapshot(codigo="A", tipo="licitacion", datos={"titulo": "Zeta"},
+                               fecha_publicacion=datetime(2026, 1, 10), region=13),
+            LicitacionSnapshot(codigo="B", tipo="licitacion", datos={"titulo": "Alfa"},
+                               fecha_publicacion=datetime(2026, 3, 10)),
+        ])
+        db.commit()
+    c = app.test_client()
+    _login(c, "f@test.com")
+    r = c.get("/licitaciones?fd=2026-02-01").get_data(as_text=True)
+    assert "Alfa" in r and "Zeta" not in r
+    r = c.get("/licitaciones?enr=si").get_data(as_text=True)
+    assert "Zeta" in r and "Alfa" not in r
+    r = c.get("/licitaciones?orden=titulo_asc").get_data(as_text=True)
+    assert r.index("Alfa") < r.index("Zeta")
+
+
+# ── Rule validation ───────────────────────────────────────────
+def test_rule_form_rejects_bad_type_and_filters(app):
+    from app.database import SessionLocal
+    from app.models import ReglaUsuario
+    _mk_user("r@test.com")
+    c = app.test_client()
+    _login(c, "r@test.com")
+    for data in (
+        {"nombre_regla": "x", "tipo_entidad": "compra_agil", "email_destino": "r@test.com", "filtros": "{}"},
+        {"nombre_regla": "x", "tipo_entidad": "licitacion", "email_destino": "mal", "filtros": "{}"},
+        {"nombre_regla": "x", "tipo_entidad": "licitacion", "email_destino": "r@test.com", "filtros": "[1]"},
+        {"nombre_regla": "x", "tipo_entidad": "licitacion", "email_destino": "r@test.com", "filtros": '{"nope": 1}'},
+    ):
+        c.post("/reglas/nueva", data=data)
+    with SessionLocal() as db:
+        assert db.query(ReglaUsuario).count() == 0
+    c.post("/reglas/nueva", data={"nombre_regla": "ok", "tipo_entidad": "licitacion",
+                                  "email_destino": "r@test.com", "filtros": '{"region": 13}'})
+    with SessionLocal() as db:
+        assert db.query(ReglaUsuario).count() == 1
+
+
+# ── Config / cookies / healthz ────────────────────────────────
+def test_cookie_flags_and_error_handlers(app):
+    assert app.config["SESSION_COOKIE_HTTPONLY"] is True
+    assert app.config["SESSION_COOKIE_SAMESITE"] == "Lax"
+    c = app.test_client()
+    r = c.get("/no-existe")
+    assert r.status_code == 404
+    assert "Traceback" not in r.get_data(as_text=True)
+
+
+def test_healthz_does_not_leak_error_detail(app, monkeypatch):
+    import app.database as dbmod
+
+    class Boom:
+        def connect(self):
+            raise RuntimeError("password=supersecreto host=db")
+    monkeypatch.setattr(dbmod, "engine", Boom())
+    r = app.test_client().get("/healthz")
+    assert r.status_code == 503
+    assert "supersecreto" not in r.get_data(as_text=True)
+
+
+def test_config_cookie_secure_and_redact(monkeypatch):
+    import config
+    s = config.Settings(APP_ENV="production", COOKIE_SECURE=None)
+    assert s.cookie_secure is True
+    assert config.Settings(APP_ENV="development", COOKIE_SECURE=None).cookie_secure is False
+    assert config.Settings(APP_ENV="production", COOKIE_SECURE=False).cookie_secure is False
+    assert "secreto" not in config.redact_db_url("postgresql+psycopg://u:secreto@h:5432/d")
+
+
+def test_production_rejects_weak_secret(monkeypatch):
+    import config
+    from app.security import check_insecure_defaults
+    monkeypatch.setattr(config.settings, "APP_ENV", "production")
+    monkeypatch.setattr(config.settings, "SECRET_KEY", "corta")
+    with pytest.raises(RuntimeError):
+        check_insecure_defaults()
