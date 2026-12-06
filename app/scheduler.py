@@ -264,7 +264,16 @@ def ejecutar_ciclo_completo() -> Dict:
                 ticket_row = db.query(UserTicket).filter_by(user_id=user.id, activo=True).first()
                 if not ticket_row:
                     continue
-                ticket = ticket_row.get_ticket()
+                try:
+                    ticket = ticket_row.get_ticket()
+                except ValueError:
+                    # FERNET_KEY distinta a la usada al guardar el ticket: no es un bug de la app.
+                    stats["errores"] += 1
+                    logger.error(
+                        "user_id=%s: su ticket no se puede descifrar (FERNET_KEY distinta a la "
+                        "original). Restaura la FERNET_KEY antigua o pide al usuario volver a "
+                        "guardar su ticket en Configuración.", user.id)
+                    continue
             r = _ciclo_usuario(user, ticket)
             stats["usuarios_procesados"] += 1
             stats["alertas_nuevas"] += r.get("alertas_nuevas", 0)

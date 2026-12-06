@@ -252,3 +252,17 @@ def test_production_rejects_weak_secret(monkeypatch):
     monkeypatch.setattr(config.settings, "SECRET_KEY", "corta")
     with pytest.raises(RuntimeError):
         check_insecure_defaults()
+
+
+def test_cycle_survives_undecryptable_ticket(app, monkeypatch):
+    """FERNET_KEY cambiada: el ciclo no revienta ni imprime traceback, cuenta 1 error."""
+    from app.database import SessionLocal
+    from app.models import UserTicket
+    import app.scheduler as sch
+    uid = _mk_user("fk@test.com")
+    with SessionLocal() as db:
+        db.add(UserTicket(user_id=uid, ticket_cifrado="no-descifrable", activo=True))
+        db.commit()
+    monkeypatch.setattr(sch, "encolar_resumen_admin", lambda stats: None)
+    stats = sch.ejecutar_ciclo_completo()
+    assert stats["errores"] == 1 and stats["usuarios_procesados"] == 0
