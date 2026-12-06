@@ -266,3 +266,21 @@ def test_cycle_survives_undecryptable_ticket(app, monkeypatch):
     monkeypatch.setattr(sch, "encolar_resumen_admin", lambda stats: None)
     stats = sch.ejecutar_ciclo_completo()
     assert stats["errores"] == 1 and stats["usuarios_procesados"] == 0
+
+
+def test_create_admin_on_fresh_db_and_promote_existing(tmp_path):
+    """--create-admin funciona en BD vacía y promueve a un usuario ya existente (sin colgarse)."""
+    import subprocess, sys, os
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, DATABASE_URL=f"sqlite:///{tmp_path}/t.db", APP_ENV="development",
+               SECRET_KEY="x" * 40, FERNET_KEY="nxnwbct6-gajdCxxUTPWtgAdrdQhtErWQkERhrABPpg=")
+    run = lambda *a: subprocess.run([sys.executable, *a], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=60)
+    r = run("main.py", "--create-admin", "ad@test.com", "ClaveLarga12345")
+    assert r.returncode == 0, r.stderr[-500:]
+    r = run("main.py", "--create-admin", "ad@test.com", "otra-clave-xyz-123")   # ya existe
+    assert r.returncode == 0, r.stderr[-500:]
+    r = run("scripts/hacer_pro.py", "ad@test.com", "--free")
+    assert r.returncode == 0 and "plan=free" in r.stdout
+    r = run("scripts/hacer_pro.py", "ad@test.com")
+    assert "plan=pro" in r.stdout

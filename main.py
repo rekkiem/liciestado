@@ -21,6 +21,7 @@ _shutdown = threading.Event()
 
 
 def run_once():
+    init_db()
     from app.scheduler import ejecutar_ciclo_completo
     logger.info("Ejecutando ciclo --once…")
     ejecutar_ciclo_completo()
@@ -29,15 +30,26 @@ def run_once():
 
 
 def create_admin(email: str, password: str):
-    from app.auth import registrar_usuario, EmailYaRegistrado
+    """Crea un usuario Pro+admin; si ya existe, lo promueve a Pro+admin (no cambia su clave)."""
+    init_db()
+    from app.auth import registrar_usuario, EmailYaRegistrado, PasswordDebil, EmailInvalido
     from app.models import User
+    email = email.strip().lower()
     try:
-        user = registrar_usuario(email, password, "Admin")
-        with get_db() as db:
-            db.query(User).filter_by(id=user.id).update({"plan": "pro", "is_admin": True})
-        logger.info("Admin creado: %s (plan=pro, is_admin=True)", email)
+        registrar_usuario(email, password, "Admin")
+        logger.info("Usuario creado: %s", email)
     except EmailYaRegistrado:
-        logger.info("Usuario ya existe: %s", email)
+        logger.info("Usuario ya existía: %s (se promueve, clave sin cambios)", email)
+    except (PasswordDebil, EmailInvalido) as e:
+        logger.error("No se creó el usuario: %s", e)
+        sys.exit(1)
+    with get_db() as db:
+        n = db.query(User).filter_by(email=email).update(
+            {"plan": "pro", "is_admin": True, "activo": True})
+    if not n:
+        logger.error("Usuario no encontrado tras crearlo: %s", email)
+        sys.exit(1)
+    logger.info("OK: %s -> plan=pro, is_admin=True", email)
     sys.exit(0)
 
 

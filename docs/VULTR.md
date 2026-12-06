@@ -49,7 +49,23 @@ Valida las variables, hace `up -d --build`, aplica migraciones Alembic (el conte
 docker compose -f docker-compose.prod.yml --env-file .env.production exec app \
   python main.py --create-admin admin@tudominio.cl 'UnaClaveLargaYSegura'
 ```
+Si el usuario ya existe, el mismo comando lo **promueve** a Pro+admin sin tocar su clave. Para promover a otro usuario: `exec app python scripts/hacer_pro.py correo@dominio.cl [--admin|--free]`.
 Entra a `https://licitaciones.tudominio.cl`, configura tu ticket en *Configuración*.
+
+## 5b. Llevar tus datos locales a Vultr (opcional, recomendado para la demo)
+Ahorra días de descarga: copias tu SQLite local (licitaciones, usuarios, reglas, alertas) a Postgres.
+**Requisito:** la `FERNET_KEY` de `.env.production` debe ser **la misma** que usas en local; si no, los tickets guardados no se pueden descifrar (la app lo avisa y puedes re-guardarlos en Configuración).
+```bash
+# En tu PC (PowerShell): sube la BD al servidor
+scp .\mercadopublico.db deploy@IP:/home/deploy/mercadopublico.db
+# En el servidor, con la app ya desplegada:
+P="docker compose -f docker-compose.prod.yml --env-file .env.production"
+docker cp ~/mercadopublico.db liciestado_app:/tmp/mercadopublico.db
+$P exec app python scripts/sqlite_to_postgres.py --sqlite sqlite:////tmp/mercadopublico.db \
+  --postgres "$(docker exec liciestado_app printenv DATABASE_URL)" --skip-existing
+$P exec app rm /tmp/mercadopublico.db && rm ~/mercadopublico.db
+```
+Usa `--dry-run` primero para ver los conteos. Después ejecuta un ciclo para traer lo último: `$P exec app python main.py --once`.
 
 ## 6. Backups (cron)
 ```bash
