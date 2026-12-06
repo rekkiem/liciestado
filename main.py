@@ -92,6 +92,8 @@ def run_server():
         detener_scheduler()
         from app.email_service import detener_worker
         detener_worker(timeout=5)
+        from app.outbox import detener_worker_outbox
+        detener_worker_outbox(timeout=5)
         logger.info("Apagado limpio.")
 
 

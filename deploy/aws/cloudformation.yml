@@ -33,14 +33,35 @@ Parameters:
 
   CertificateArn:
     Type: String
-    Description: ARN del certificado ACM para HTTPS (dejar vacío para HTTP only)
-    Default: ""
+    Description: ARN del certificado ACM validado para el dominio de la app
+    AllowedPattern: "^arn:aws:acm:[a-z0-9-]+:[0-9]{12}:certificate/[a-f0-9-]+$"
+
+  DomainName:
+    Type: String
+    Description: Dominio DNS que apunta al Application Load Balancer y coincide con el certificado
+    AllowedPattern: "^[A-Za-z0-9.-]+$"
 
   DbPassword:
     Type: String
     NoEcho: true
     Description: Contraseña para la BD PostgreSQL (mínimo 16 caracteres)
     MinLength: 16
+
+  SecretKey:
+    Type: String
+    NoEcho: true
+    Description: SECRET_KEY aleatoria de Flask (openssl rand -hex 32)
+    MinLength: 64
+    MaxLength: 64
+    AllowedPattern: "^[a-fA-F0-9]{64}$"
+
+  FernetKey:
+    Type: String
+    NoEcho: true
+    Description: Clave Fernet generada con cryptography.fernet.Fernet.generate_key()
+    MinLength: 44
+    MaxLength: 44
+    AllowedPattern: "^[A-Za-z0-9_-]{43}=$"
 
   DashboardPass:
     Type: String
@@ -79,9 +100,6 @@ Parameters:
     Default: 512
     AllowedValues: [512, 1024, 2048, 4096]
 
-Conditions:
-  HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
-
 # ── Recursos ──────────────────────────────────────────────────────────────────
 Resources:
 
@@ -96,7 +114,8 @@ Resources:
           "TICKET_MERCADO_PUBLICO": "${TicketMercadoPublico}",
           "DASHBOARD_PASS":         "${DashboardPass}",
           "SMTP_PASSWORD":          "${SmtpPassword}",
-          "SECRET_KEY":             "${AWS::StackId}",
+          "SECRET_KEY":             "${SecretKey}",
+          "FERNET_KEY":              "${FernetKey}",
           "DB_PASSWORD":            "${DbPassword}"
         }
 
@@ -266,13 +285,13 @@ Resources:
       Protocol: HTTP
       VpcId: !Ref VpcId
       TargetType: ip
-      HealthCheckPath: /
+      HealthCheckPath: /healthz
       HealthCheckIntervalSeconds: 30
       HealthCheckTimeoutSeconds: 10
       HealthyThresholdCount: 2
       UnhealthyThresholdCount: 3
       Matcher:
-        HttpCode: "200,401"    # 401 es OK (necesita auth)
+        HttpCode: "200"
 
   AlbListenerHttp:
     Type: AWS::ElasticLoadBalancingV2::Listener
@@ -281,18 +300,13 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
-        - !If
-          - HasCertificate
-          - Type: redirect
-            RedirectConfig:
-              Protocol: HTTPS
-              Port: "443"
-              StatusCode: HTTP_301
-          - Type: forward
-            TargetGroupArn: !Ref AlbTargetGroup
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: "443"
+            StatusCode: HTTP_301
 
   AlbListenerHttps:
-    Condition: HasCertificate
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
       LoadBalancerArn: !Ref Alb
@@ -343,7 +357,7 @@ Resources:
           Environment:
             - Name: DATABASE_URL
               Value: !Sub
-                - "postgresql://mp_user:${DbPassword}@${DbEndpoint}:5432/mp_alertas"
+                - "postgresql+psycopg://mp_user:${DbPassword}@${DbEndpoint}:5432/mp_alertas"
                 - DbEndpoint: !GetAtt RdsInstance.Endpoint.Address
             - Name: SMTP_HOST
               Value: !Ref SmtpHost
@@ -361,8 +375,12 @@ Resources:
               Value: admin
             - Name: TIMEZONE
               Value: America/Santiago
+            - Name: APP_ENV
+              Value: production
+            - Name: PROXY_COUNT
+              Value: "1"
             - Name: APP_BASE_URL
-              Value: !Sub "https://${Alb.DNSName}"
+              Value: !Sub "https://${DomainName}"
             - Name: PORT
               Value: "5000"
           Secrets:
@@ -374,6 +392,8 @@ Resources:
               ValueFrom: !Sub "${AppSecret}:SMTP_PASSWORD::"
             - Name: SECRET_KEY
               ValueFrom: !Sub "${AppSecret}:SECRET_KEY::"
+            - Name: FERNET_KEY
+              ValueFrom: !Sub "${AppSecret}:FERNET_KEY::"
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -383,7 +403,7 @@ Resources:
           HealthCheck:
             Command:
               - CMD-SHELL
-              - "curl -f -u admin:${DASHBOARD_PASS} http://localhost:5000/ || exit 1"
+              - "curl -fsS http://localhost:5000/healthz || exit 1"
             Interval: 30
             Timeout: 10
             Retries: 3
@@ -394,6 +414,7 @@ Resources:
     Type: AWS::ECS::Service
     DependsOn:
       - AlbListenerHttp
+      - AlbListenerHttps
     Properties:
       ServiceName: !Sub "${AppName}-service"
       Cluster: !Ref EcsCluster
@@ -429,10 +450,7 @@ Resources:
 Outputs:
   DashboardUrl:
     Description: URL del dashboard
-    Value: !Sub
-      - "${Protocol}://${AlbDns}"
-      - Protocol: !If [HasCertificate, https, http]
-        AlbDns: !GetAtt Alb.DNSName
+    Value: !Sub "https://${DomainName}"
 
   EcrRepositoryUri:
     Description: URI del repositorio ECR

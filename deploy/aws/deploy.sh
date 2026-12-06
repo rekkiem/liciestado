@@ -113,28 +113,7 @@ if [[ "$MODE" != "--build-only" ]]; then
     # Verificar archivo de parámetros
     PARAMS_FILE="deploy/aws/params.${ENV}.json"
     if [ ! -f "$PARAMS_FILE" ]; then
-        warn "No se encontró $PARAMS_FILE. Usando params.example.json como guía."
-        cat << 'PARAMS_EXAMPLE' > "deploy/aws/params.example.json"
-[
-  {"ParameterKey": "AppName",              "ParameterValue": "mp-alertas"},
-  {"ParameterKey": "Environment",          "ParameterValue": "production"},
-  {"ParameterKey": "DockerImage",          "ParameterValue": "123456789.dkr.ecr.us-east-1.amazonaws.com/mp-alertas:latest"},
-  {"ParameterKey": "VpcId",               "ParameterValue": "vpc-xxxxxxxxx"},
-  {"ParameterKey": "SubnetIds",            "ParameterValue": "subnet-aaa,subnet-bbb"},
-  {"ParameterKey": "PrivateSubnetIds",     "ParameterValue": "subnet-ccc,subnet-ddd"},
-  {"ParameterKey": "DbPassword",           "ParameterValue": "CAMBIAR_PASSWORD_SEGURO_16CHARS"},
-  {"ParameterKey": "DashboardPass",        "ParameterValue": "CAMBIAR_DASHBOARD_PASS"},
-  {"ParameterKey": "TicketMercadoPublico", "ParameterValue": "TU_TICKET_API"},
-  {"ParameterKey": "SmtpPassword",         "ParameterValue": "TU_SMTP_PASSWORD"},
-  {"ParameterKey": "SmtpHost",             "ParameterValue": "smtp.gmail.com"},
-  {"ParameterKey": "SmtpUser",             "ParameterValue": "tu@gmail.com"},
-  {"ParameterKey": "AdminEmail",           "ParameterValue": "admin@tudominio.cl"},
-  {"ParameterKey": "CertificateArn",       "ParameterValue": ""},
-  {"ParameterKey": "ContainerCpu",         "ParameterValue": "256"},
-  {"ParameterKey": "ContainerMemory",      "ParameterValue": "512"}
-]
-PARAMS_EXAMPLE
-        error "Crea el archivo $PARAMS_FILE con tus valores (ver params.example.json)"
+        error "Crea $PARAMS_FILE desde deploy/aws/params.example.json y configura sus valores"
     fi
 
     # Inyectar imagen si fue buildeada en esta sesión

@@ -334,3 +334,10 @@ def iniciar_worker_outbox():
     _worker_thread = threading.Thread(target=_worker_loop, daemon=True, name="outbox-worker")
     _worker_thread.start()
     logger.info("Outbox worker iniciado")
+
+
+def detener_worker_outbox(timeout: float = 10) -> None:
+    """Detiene el worker y espera brevemente para permitir un apagado limpio."""
+    _stop.set()
+    if _worker_thread and _worker_thread.is_alive():
+        _worker_thread.join(timeout=max(0, timeout))
