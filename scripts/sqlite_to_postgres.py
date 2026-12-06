@@ -22,7 +22,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import JSON, bindparam, create_engine, inspect, text
 from sqlalchemy.engine import Engine
 
 logging.basicConfig(
@@ -159,9 +159,11 @@ def _reset_sequences(pg: Engine, tables: list[str]) -> None:
             max_id = conn.execute(
                 text(f'SELECT COALESCE(MAX(id), 0) FROM "{table}"')
             ).scalar()
+            # setval no admite 0: tabla vacía → (1, is_called=false) para que el próximo id sea 1
+            m = int(max_id)
             conn.execute(
-                text("SELECT setval(CAST(:seq AS regclass), :m, true)"),
-                {"seq": seq, "m": int(max_id)},
+                text("SELECT setval(CAST(:seq AS regclass), :m, :called)"),
+                {"seq": seq, "m": max(m, 1), "called": m > 0},
             )
             logger.info("  setval %s → %s", seq, max_id)
 
@@ -228,6 +230,15 @@ def migrate(
             insert_sql = text(
                 f'INSERT INTO "{table}" ({col_list}) VALUES ({placeholders})'
             )
+
+        # Columnas JSON: bindparam tipado para que psycopg3 serialice dict/list (si no, "cannot adapt dict")
+        json_binds = [
+            bindparam(c, type_=JSON(none_as_null=True))
+            for c in cols
+            if c in JSON_COLUMNS.get(table, set()) or "json" in dst_types.get(c, "")
+        ]
+        if json_binds:
+            insert_sql = insert_sql.bindparams(*json_binds)
 
         try:
             with dst.begin() as conn:
