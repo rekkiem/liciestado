@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import logging
 from logging.config import fileConfig
 from pathlib import Path
 
@@ -17,7 +18,9 @@ from app.database import Base  # noqa: E402
 import app.models  # noqa: E402, F401 — registra modelos en metadata
 
 config = context.config
-if config.config_file_name is not None:
+# Solo configurar logging cuando alembic corre como CLI. Si lo invoca la app (init_db),
+# el root logger ya tiene handlers y fileConfig los reemplazaría silenciando los logs de la app.
+if config.config_file_name is not None and not logging.getLogger().handlers:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
