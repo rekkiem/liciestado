@@ -104,10 +104,20 @@ def init_db():
     rev = _alembic_current_rev() if has_alembic else None
 
     if is_sqlite:
+        bd_nueva = not tables
         # Asegura tablas base + columnas legacy
         Base.metadata.create_all(bind=engine)
         _run_sqlite_legacy_migrations()
-        if not has_alembic or rev is None:
+        if bd_nueva:
+            # create_all ya dejó el esquema en su versión final: marcar HEAD (antes se marcaba
+            # 001 y en cada arranque 'upgrade head' fallaba con "table already exists").
+            try:
+                from alembic import command
+                command.stamp(_alembic_cfg(), "head")
+                logger.info("init_db: SQLite nueva → create_all + alembic stamp head")
+            except Exception as e:
+                logger.warning("init_db: stamp head falló (%s); schema listo vía create_all", e)
+        elif not has_alembic or rev is None:
             try:
                 from alembic import command
                 command.stamp(_alembic_cfg(), "001_baseline")

@@ -81,6 +81,8 @@ def run(
             q = q.filter(LicitacionSnapshot.region.is_(None))
         q = q.filter(LicitacionSnapshot.enrich_attempts < max_attempts)
         total_pendiente = q.count()
+        # Lo más reciente primero: es lo que importa para alertas y para la demo
+        q = q.order_by(LicitacionSnapshot.fecha_sincronizacion.desc())
         pendientes = q.limit(limite).all() if limite is not None else q.all()
         codigos = [(s.id, s.codigo, s.tipo) for s in pendientes]
 

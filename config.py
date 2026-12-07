@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     ADMIN_EMAIL: Optional[str] = None
     SCHEDULER_HOUR: int = 6
     SCHEDULER_MINUTE: int = 0
+    # Horas (Chile) de cada ciclo de sincronización, ej. "6,12,18". Vacío = solo SCHEDULER_HOUR.
+    SCHEDULER_HOURS: str = "6,12,18"
+    # La API lista UN día por petición: se sincroniza hoy + N días hacia atrás (cubre caídas/huecos).
+    SYNC_DIAS_ATRAS: int = 2
+    # Detalle (región/monto/organismo) de licitaciones NUEVAS por ciclo; el listado no los trae.
+    ENRICH_ON_SYNC_MAX: int = 150
     TIMEZONE: str = "America/Santiago"
     ALERT_DEDUP_DAYS: int = 30
     APP_BASE_URL: str = "http://localhost:5000"
@@ -59,6 +65,16 @@ class Settings(BaseSettings):
         if v < 1:
             raise ValueError("API_RATE_PER_DAY debe ser >= 1")
         return v
+
+    @property
+    def scheduler_hours(self) -> str:
+        """Lista de horas válida para CronTrigger (ej. '6,12,18')."""
+        horas = []
+        for h in (self.SCHEDULER_HOURS or "").split(","):
+            h = h.strip()
+            if h.isdigit() and 0 <= int(h) <= 23 and h not in horas:
+                horas.append(h)
+        return ",".join(horas) if horas else str(self.SCHEDULER_HOUR)
 
     @property
     def is_production(self) -> bool:

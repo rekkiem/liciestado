@@ -3,6 +3,7 @@ app/scheduler.py — Scheduler multi-tenant con webhooks, digest y quota trackin
 """
 from __future__ import annotations
 import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
@@ -52,7 +53,149 @@ def _quota_disponible(user_id: int) -> int:
         return max(0, settings.API_RATE_PER_DAY - usados)
 
 
-def _sincronizar_tipo(tipo: str, ticket: str, user_id: int, dias: int = 1) -> List[Dict]:
+_VACIO = (None, "", [], {})
+
+
+def _dias_a_sincronizar() -> List[datetime]:
+    """Hoy (hora Chile) y SYNC_DIAS_ATRAS días previos, del más antiguo al más reciente.
+
+    La API del Mercado Público lista UN día por petición (`fecha=ddmmaaaa`): hay que pedir
+    cada día. Cubrir varios días recupera huecos si el servidor estuvo caído.
+    """
+    from zoneinfo import ZoneInfo
+    hoy = datetime.now(ZoneInfo(settings.TIMEZONE))
+    n = max(0, int(settings.SYNC_DIAS_ATRAS))
+    return [hoy - timedelta(days=d) for d in range(n, -1, -1)]
+
+
+def _merge_snapshot(snap: LicitacionSnapshot, entidad: Dict, fp: Optional[datetime]) -> None:
+    """Actualiza un snapshot SIN borrar datos ya conocidos.
+
+    El listado trae pocos campos (código, nombre, estado, cierre). Un update ingenuo pisaba
+    región/monto/organismo enriquecidos con None en cada ciclo.
+    """
+    old = dict(snap.datos or {})
+    nuevo = dict(old)
+    for k, v in entidad.items():
+        if v in _VACIO and k in nuevo:
+            continue
+        if k == "_raw" and isinstance(old.get("_raw"), dict) and isinstance(v, dict) \
+                and len(old["_raw"]) >= len(v):
+            continue
+        nuevo[k] = v
+    nuevo["_enriquecido"] = bool(old.get("_enriquecido") or entidad.get("_enriquecido"))
+    snap.datos = nuevo
+    if entidad.get("region") is not None:
+        snap.region = entidad["region"]
+    if entidad.get("monto_clp") is not None:
+        snap.monto_clp = entidad["monto_clp"]
+    if entidad.get("estado"):
+        snap.estado = entidad["estado"]
+    if fp:
+        snap.fecha_publicacion = fp
+    snap.fecha_sincronizacion = _utcnow()
+
+
+def _fp(entidad: Dict) -> Optional[datetime]:
+    if entidad.get("fecha_publicacion"):
+        try:
+            return datetime.fromisoformat(str(entidad["fecha_publicacion"])[:19])
+        except Exception:
+            return None
+    return None
+
+
+def _upsert_snapshots(tipo: str, items: List[tuple]) -> List[str]:
+    """items = [(entidad, 'YYYY-MM-DD' del listado)]. Devuelve los códigos NUEVOS (en orden)."""
+    nuevos: List[str] = []
+    actualizados = 0
+    with get_db() as db:
+        codigos = [e["codigo"] for e, _ in items]
+        existentes: Dict[str, LicitacionSnapshot] = {}
+        for k in range(0, len(codigos), 500):          # SQLite limita variables por consulta
+            chunk = codigos[k:k + 500]
+            for snap in db.query(LicitacionSnapshot).filter(LicitacionSnapshot.codigo.in_(chunk)).all():
+                existentes[snap.codigo] = snap
+        for entidad, dia in items:
+            codigo = entidad["codigo"]
+            snap = existentes.get(codigo)
+            # El listado de un día = publicadas ese día: sirve de fecha si el ítem no la trae.
+            if not entidad.get("fecha_publicacion") and not (snap and snap.fecha_publicacion):
+                entidad["fecha_publicacion"] = dia
+            fp = _fp(entidad)
+            if snap:
+                _merge_snapshot(snap, entidad, fp)
+                actualizados += 1
+            else:
+                snap = LicitacionSnapshot(
+                    codigo=codigo, tipo=tipo, datos=entidad,
+                    region=entidad.get("region"), monto_clp=entidad.get("monto_clp"),
+                    estado=entidad.get("estado"), fecha_publicacion=fp,
+                )
+                db.add(snap)
+                existentes[codigo] = snap
+                nuevos.append(codigo)
+    logger.info("[SYNC] %s → %d nuevos, %d actualizados", tipo, len(nuevos), actualizados)
+    return nuevos
+
+
+def _enriquecer_nuevos(tipo: str, ticket: str, codigos: List[str], max_n: int) -> int:
+    """Detalle (región, monto, organismo…) de hasta max_n códigos nuevos. Devuelve cuántos.
+
+    Corta limpio ante 429/cuota: lo pendiente lo recoge scripts/enriquecer_bd.py.
+    """
+    from app.api_client import make_enrich_client, QuotaExhaustedException, RateLimitedException
+    from app.normalizer import normalizar_licitacion, normalizar_orden_compra
+
+    if max_n <= 0 or not codigos:
+        return 0
+    client = make_enrich_client(ticket=ticket)
+    hechos = 0
+    for codigo in codigos[:max_n]:
+        try:
+            if tipo == "orden_compra":
+                det = client.get_oc_detalle(codigo)
+                norm = normalizar_orden_compra(det) if det else None
+            else:
+                det = client.get_licitacion_detalle(codigo)
+                norm = normalizar_licitacion(det) if det else None
+        except (QuotaExhaustedException, RateLimitedException) as e:
+            logger.warning("[ENRICH] corte limpio tras %d detalle(s): %s", hechos, e)
+            break
+        except Exception:
+            logger.exception("[ENRICH] error en %s", codigo)
+            continue
+        if not norm or not norm.get("codigo"):
+            continue
+        with get_db() as db:
+            snap = db.query(LicitacionSnapshot).filter_by(codigo=codigo).first()
+            if snap:
+                _merge_snapshot(snap, norm, _fp(norm))
+                snap.detalle_obtenido_en = _utcnow()
+                snap.enrich_attempts = (snap.enrich_attempts or 0) + 1
+                snap.last_enrich_error = None
+        hechos += 1
+    logger.info("[ENRICH] %s: %d/%d con detalle", tipo, hechos, min(len(codigos), max_n))
+    return hechos
+
+
+def _datos_de(codigos: List[str]) -> List[Dict]:
+    """Datos vigentes (ya fusionados/enriquecidos) de los códigos dados."""
+    out: List[Dict] = []
+    with get_db() as db:
+        for k in range(0, len(codigos), 500):
+            for snap in db.query(LicitacionSnapshot).filter(
+                    LicitacionSnapshot.codigo.in_(codigos[k:k + 500])).all():
+                if snap.datos:
+                    out.append(snap.datos)
+    return out
+
+
+def _sincronizar_tipo(tipo: str, ticket: str, user_id: int, dias: Optional[int] = None) -> List[Dict]:
+    """Descarga hoy + días previos, guarda en snapshots sin pisar datos y enriquece lo nuevo.
+
+    Devuelve los datos vigentes de todo lo listado, para evaluar reglas.
+    """
     from app.api_client import MercadoPublicoClient, QuotaExhaustedException
 
     if tipo == "compra_agil":
@@ -68,77 +211,46 @@ def _sincronizar_tipo(tipo: str, ticket: str, user_id: int, dias: int = 1) -> Li
         return []
 
     client = MercadoPublicoClient(ticket=ticket)
-    fecha_api = client.to_api_date(datetime.now() - timedelta(days=dias))
-    iterator = (client.iter_licitaciones(fecha_desde=fecha_api)
-                if tipo == "licitacion"
-                else client.iter_ordenes_compra(fecha_desde=fecha_api))
-
-    logger.info("[SYNC user=%d] Tipo=%s desde %s", user_id, tipo, fecha_api)
-    entidades_norm: List[Dict] = []
+    dias_lista = _dias_a_sincronizar() if dias is None else [
+        d for d in _dias_a_sincronizar()[-(max(0, dias) + 1):]]
+    items: List[tuple] = []
     seen: set = set()
-    req_count = 0
 
     try:
-        for raw in iterator:
-            entidad = normalizar_entidad(raw, tipo)
-            if not entidad:
-                continue
-            codigo = entidad.get("codigo", "")
-            if not codigo or codigo in seen:
-                continue
-            seen.add(codigo)
-            entidades_norm.append(entidad)
-            req_count += 1
-            if req_count >= min(max_reg, disponible):
-                logger.info("[SYNC] Límite alcanzado (%d)", req_count)
+        for dia in dias_lista:
+            fecha_api = client.to_api_date(dia)
+            dia_iso = dia.strftime("%Y-%m-%d")
+            iterator = (client.iter_licitaciones(fecha_desde=fecha_api)
+                        if tipo == "licitacion"
+                        else client.iter_ordenes_compra(fecha_desde=fecha_api))
+            logger.info("[SYNC user=%d] Tipo=%s fecha=%s", user_id, tipo, fecha_api)
+            for raw in iterator:
+                entidad = normalizar_entidad(raw, tipo)
+                codigo = (entidad or {}).get("codigo", "")
+                if not codigo or codigo in seen:
+                    continue
+                seen.add(codigo)
+                items.append((entidad, dia_iso))
+                if len(items) >= min(max_reg, disponible):
+                    logger.info("[SYNC] Límite alcanzado (%d)", len(items))
+                    break
+            if len(items) >= min(max_reg, disponible):
                 break
     except QuotaExhaustedException:
-        logger.warning("[SYNC] Cuota agotada user=%d tras %d items", user_id, req_count)
+        logger.warning("[SYNC] Cuota agotada user=%d tras %d items", user_id, len(items))
     except Exception:
         logger.exception("[SYNC] Error tipo=%s user=%d", tipo, user_id)
 
-    if req_count:
-        _incrementar_quota(user_id, max(1, req_count // 100 + 1))
-
-    if not entidades_norm:
+    if items:
+        _incrementar_quota(user_id, max(1, len(items) // 100 + 1))
+    if not items:
         return []
 
-    nuevos = actualizados = 0
-    with get_db() as db:
-        codigos = [e.get("codigo") for e in entidades_norm if e.get("codigo")]
-        existentes = {
-            s.codigo for s in db.query(LicitacionSnapshot.codigo).filter(
-                LicitacionSnapshot.codigo.in_(codigos)
-            ).all()
-        }
-        for entidad in entidades_norm:
-            codigo = entidad.get("codigo")
-            if not codigo:
-                continue
-            fp = None
-            if entidad.get("fecha_publicacion"):
-                try:
-                    fp = datetime.fromisoformat(str(entidad["fecha_publicacion"])[:19])
-                except Exception:
-                    pass
-            if codigo in existentes:
-                db.query(LicitacionSnapshot).filter_by(codigo=codigo).update({
-                    "datos": entidad, "region": entidad.get("region"),
-                    "monto_clp": entidad.get("monto_clp"),
-                    "estado": entidad.get("estado"), "fecha_publicacion": fp,
-                })
-                actualizados += 1
-            else:
-                db.add(LicitacionSnapshot(
-                    codigo=codigo, tipo=tipo, datos=entidad,
-                    region=entidad.get("region"), monto_clp=entidad.get("monto_clp"),
-                    estado=entidad.get("estado"), fecha_publicacion=fp,
-                ))
-                existentes.add(codigo)
-                nuevos += 1
-        logger.info("[SYNC user=%d] %s → %d nuevos, %d actualizados", user_id, tipo, nuevos, actualizados)
-
-    return entidades_norm
+    nuevos = _upsert_snapshots(tipo, items)
+    hechos = _enriquecer_nuevos(tipo, ticket, nuevos, int(settings.ENRICH_ON_SYNC_MAX))
+    if hechos:
+        _incrementar_quota(user_id, hechos)
+    return _datos_de([e["codigo"] for e, _ in items])
 
 
 def _evaluar_reglas_sobre_entidades(reglas, entidades, user_id, notif_mode="digest") -> Dict:
@@ -155,6 +267,9 @@ def _evaluar_reglas_sobre_entidades(reglas, entidades, user_id, notif_mode="dige
 
     with get_db() as db:
         for regla in reglas:
+            # Las reglas llegan desacopladas de la sesión: persistir por id (antes nunca se guardaba)
+            db.query(ReglaUsuario).filter_by(id=regla.id).update(
+                {"fecha_ultima_ejecucion": _utcnow()}, synchronize_session=False)
             coincidencias = [e for e in entidades if evaluar_regla(regla, e)]
             if not coincidencias:
                 continue
@@ -189,8 +304,6 @@ def _evaluar_reglas_sobre_entidades(reglas, entidades, user_id, notif_mode="dige
                         alerta_id=alerta.id, user_id=user_id,
                     )
 
-            regla.fecha_ultima_ejecucion = _utcnow()
-
     return {"alertas_nuevas": alertas_nuevas}
 
 
@@ -219,7 +332,7 @@ def _ciclo_usuario(user: User, ticket: str) -> Dict:
                 logger.info("[USER %d] Reutilizando %d del snapshot (< 2h)", user.id, len(snaps))
                 todas[tipo] = [s.datos for s in snaps if s.datos]
             else:
-                todas[tipo] = _sincronizar_tipo(tipo, ticket, user.id, dias=1)
+                todas[tipo] = _sincronizar_tipo(tipo, ticket, user.id)
 
     total_alertas = 0
     for tipo, entidades in todas.items():
@@ -252,11 +365,60 @@ def _ciclo_usuario(user: User, ticket: str) -> Dict:
     return {"reglas_evaluadas": len(reglas), "alertas_nuevas": total_alertas}
 
 
+_ciclo_lock = threading.Lock()
+
+
+def _descifrar_ticket_de(user_id: int) -> Optional[str]:
+    with get_db() as db:
+        row = db.query(UserTicket).filter_by(user_id=user_id, activo=True).first()
+        if not row:
+            return None
+        try:
+            return row.get_ticket()
+        except ValueError:
+            return None
+
+
+def _sincronizar_catalogo(users: List[User]) -> None:
+    """Refresca el catálogo (licitaciones + OC) con el primer ticket usable, tenga o no reglas
+    algún usuario: así el dashboard muestra datos recientes aunque nadie haya creado reglas."""
+    cutoff = _utcnow() - timedelta(hours=2)
+    for user in users:
+        ticket = _descifrar_ticket_de(user.id)
+        if not ticket:
+            continue
+        for tipo in ("licitacion", "orden_compra"):
+            with get_db() as db:
+                reciente = db.query(LicitacionSnapshot.id).filter(
+                    LicitacionSnapshot.tipo == tipo,
+                    LicitacionSnapshot.fecha_sincronizacion >= cutoff,
+                ).first()
+            if not reciente:
+                _sincronizar_tipo(tipo, ticket, user.id)
+        return
+
+
 def ejecutar_ciclo_completo() -> Dict:
+    if not _ciclo_lock.acquire(blocking=False):
+        logger.warning("Ciclo ya en ejecución: se omite este disparo")
+        return {"usuarios_procesados": 0, "alertas_nuevas": 0, "errores": 0, "omitido": True}
+    try:
+        return _ciclo_completo()
+    finally:
+        _ciclo_lock.release()
+
+
+def _ciclo_completo() -> Dict:
     logger.info("=== Ciclo multi-tenant ===")
     stats = {"usuarios_procesados": 0, "alertas_nuevas": 0, "errores": 0}
     with get_db() as db:
         users = db.query(User).filter_by(activo=True).all()
+
+    try:
+        _sincronizar_catalogo(users)
+    except Exception:
+        stats["errores"] += 1
+        logger.exception("Sincronización del catálogo")
 
     for user in users:
         try:
@@ -299,17 +461,18 @@ def ejecutar_regla_manualmente(
         regla = q.first()
         if not regla:
             return {"error": "Regla no encontrada"}
-        ticket = ticket_override
-        if not ticket:
-            tr = db.query(UserTicket).filter_by(user_id=regla.user_id, activo=True).first()
-            ticket = tr.get_ticket() if tr else None
-        if not ticket:
-            return {"error": "Sin ticket API"}
+        regla_user_id = regla.user_id
         tipo = regla.tipo_entidad
-        entidades = _sincronizar_tipo(tipo, ticket, regla.user_id, dias=1)
-        cfg = db.query(UserConfig).filter_by(user_id=regla.user_id).first()
+        cfg = db.query(UserConfig).filter_by(user_id=regla_user_id).first()
         mode = cfg.notif_mode if cfg else "digest"
-        return _evaluar_reglas_sobre_entidades([regla], entidades, regla.user_id, mode)
+        db.expunge(regla)
+
+    ticket = ticket_override or _descifrar_ticket_de(regla_user_id)
+    if not ticket:
+        return {"error": "Sin ticket API (o no se puede descifrar: vuelve a guardarlo en Configuración)"}
+    # Sesión cerrada durante la red; se sincroniza hoy + ayer (rápido, para uso interactivo).
+    entidades = _sincronizar_tipo(tipo, ticket, regla_user_id, dias=1)
+    return _evaluar_reglas_sobre_entidades([regla], entidades, regla_user_id, mode)
 
 
 def iniciar_scheduler() -> None:
@@ -320,11 +483,11 @@ def iniciar_scheduler() -> None:
     _scheduler = BackgroundScheduler(timezone=tz)
     _scheduler.add_job(
         ejecutar_ciclo_completo,
-        CronTrigger(hour=settings.SCHEDULER_HOUR, minute=settings.SCHEDULER_MINUTE, timezone=tz),
-        id="ciclo_diario", replace_existing=True,
+        CronTrigger(hour=settings.scheduler_hours, minute=settings.SCHEDULER_MINUTE, timezone=tz),
+        id="ciclo_diario", replace_existing=True, coalesce=True, misfire_grace_time=3600,
     )
     _scheduler.start()
-    logger.info("Scheduler %02d:%02d %s", settings.SCHEDULER_HOUR, settings.SCHEDULER_MINUTE, settings.TIMEZONE)
+    logger.info("Scheduler horas=%s min=%02d %s", settings.scheduler_hours, settings.SCHEDULER_MINUTE, settings.TIMEZONE)
 
 
 def detener_scheduler() -> None:

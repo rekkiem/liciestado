@@ -1,3 +1,4 @@
+import pytest
 """pytest fixtures for LiciEstado."""
 import os
 import sys
@@ -50,3 +51,36 @@ os.environ.setdefault("API_ENRICH_RATE_PER_SECOND", "100")
 os.environ.setdefault("API_MAX_RETRIES", "5")
 os.environ.setdefault("API_CIRCUIT_BREAKER_THRESHOLD", "3")
 os.environ.setdefault("API_CIRCUIT_BREAKER_PAUSE_SEC", "1")
+
+
+@pytest.fixture()
+def app(monkeypatch):
+    """App Flask sobre SQLite en memoria. No borra módulos: parchea engine/SessionLocal
+    y, al terminar, purga los módulos que capturaron esa sesión (aísla del resto de la suite)."""
+    import sys
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    import app.database as dbmod
+    __import__("app.models")
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+
+    @event.listens_for(engine, "connect")
+    def _fk(conn, _):
+        cur = conn.cursor(); cur.execute("PRAGMA foreign_keys=ON"); cur.close()
+
+    dbmod.Base.metadata.create_all(bind=engine)
+    monkeypatch.setattr(dbmod, "engine", engine)
+    monkeypatch.setattr(dbmod, "SessionLocal", sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False))
+    from app.dashboard import create_app
+    application = create_app()
+    application.config["TESTING"] = True
+    application.config["WTF_CSRF_ENABLED"] = False
+    yield application
+    engine.dispose()
+    for name in [m for m in sys.modules if m.startswith(("app.dashboard", "app.scheduler", "app.auth"))]:
+        del sys.modules[name]
+
+

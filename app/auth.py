@@ -164,6 +164,9 @@ def validar_ticket_api(ticket: str) -> tuple[bool, str]:
             if "Listado" in data or "Cantidad" in data:
                 return True, "Ticket válido"
             return False, "La API respondió pero el formato es inesperado"
+        elif r.status_code == 429:
+            # La API limita por ticket/concurrencia: no es culpa del ticket. No bloquear el guardado.
+            return True, "La API está limitando peticiones (429): no se pudo validar ahora; se guarda igualmente"
         elif r.status_code == 401:
             return False, "Ticket inválido o expirado (401)"
         elif r.status_code == 400:

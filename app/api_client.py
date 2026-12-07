@@ -40,6 +40,17 @@ class RateLimitedException(ApiClientException):
     """Se agotaron los reintentos por 429; el servidor sigue pidiendo frenar."""
 
 
+def _api_message(resp) -> str:
+    """Mensaje de error de la API (JSON 'Mensaje' o inicio del body) para diagnosticar 429."""
+    try:
+        j = resp.json()
+        if isinstance(j, dict) and j.get("Mensaje"):
+            return str(j["Mensaje"])[:200]
+    except Exception:
+        pass
+    return (resp.text or "")[:120].replace("\n", " ")
+
+
 _TICKET_RE = re.compile(r"(?i)(ticket[=:\s]+)([^\s&\"']+)")
 
 
@@ -301,10 +312,11 @@ class MercadoPublicoClient:
                     else:
                         wait = _backoff_with_jitter(attempt, base=5.0, cap=90.0, floor=2.0)
                     logger.warning(
-                        "HTTP 429 (intento %d/%d). Esperando %.1fs\u2026",
+                        "HTTP 429 (intento %d/%d). Esperando %.1fs\u2026 API dice: %s",
                         attempt + 1,
                         retries,
                         wait,
+                        self._safe_error(_api_message(resp)),
                     )
                     time.sleep(wait)
                     continue
@@ -322,8 +334,22 @@ class MercadoPublicoClient:
                     continue
 
                 resp.raise_for_status()
+                data = resp.json()
+                # La API a veces responde 200 con {"Codigo":..,"Mensaje":..} y sin "Listado":
+                # antes se trataba como "0 resultados" en silencio.
+                if isinstance(data, dict) and "Listado" not in data and data.get("Mensaje"):
+                    msg = str(data.get("Mensaje"))
+                    if "simult" in msg.lower():       # "peticiones simultáneas"
+                        consecutive_429_in_cycle += 1
+                        last_status = 429
+                        wait = _backoff_with_jitter(attempt, base=5.0, cap=90.0, floor=2.0)
+                        logger.warning("API: %s (intento %d/%d). Esperando %.1fs\u2026",
+                                       self._safe_error(msg), attempt + 1, retries, wait)
+                        time.sleep(wait)
+                        continue
+                    raise ApiClientException(self._safe_error(f"API respondió: {msg[:200]}"))
                 self.rate_limiter.record_success()
-                return resp.json()
+                return data
 
             except requests.exceptions.Timeout:
                 if attempt < retries - 1:
@@ -482,6 +508,17 @@ class MercadoPublicoClient:
             raise
         except Exception as e:
             logger.error("Error detalle %s: %s", codigo, self._safe_error(str(e)))
+            return None
+
+    def get_oc_detalle(self, codigo: str) -> Optional[Dict]:
+        try:
+            data = self._get("publico/ordenesdecompra.json", {"codigo": codigo})
+            listado = data.get("Listado") or []
+            return listado[0] if listado else None
+        except (QuotaExhaustedException, RateLimitedException):
+            raise
+        except Exception as e:
+            logger.error("Error detalle OC %s: %s", codigo, self._safe_error(str(e)))
             return None
 
     @staticmethod

@@ -149,7 +149,7 @@ def configuracion_ticket():
         return redirect(url_for("auth.configuracion"))
 
     guardar_ticket(current_user.id, ticket)
-    flash("Ticket guardado y validado correctamente.", "success")
+    flash(f"Ticket guardado. {mensaje}.", "success")
     return redirect(url_for("auth.configuracion"))
 
 

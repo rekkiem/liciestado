@@ -5,47 +5,7 @@ from __future__ import annotations
 import pytest
 
 
-@pytest.fixture()
-def app(monkeypatch):
-    """App Flask sobre SQLite en memoria. No borra módulos: parchea engine/SessionLocal
-    y, al terminar, purga los módulos que capturaron esa sesión (aísla del resto de la suite)."""
-    import sys
-    from sqlalchemy import create_engine, event
-    from sqlalchemy.orm import sessionmaker
-    from sqlalchemy.pool import StaticPool
-    import app.database as dbmod
-    __import__("app.models")
-
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-
-    @event.listens_for(engine, "connect")
-    def _fk(conn, _):
-        cur = conn.cursor(); cur.execute("PRAGMA foreign_keys=ON"); cur.close()
-
-    dbmod.Base.metadata.create_all(bind=engine)
-    monkeypatch.setattr(dbmod, "engine", engine)
-    monkeypatch.setattr(dbmod, "SessionLocal", sessionmaker(
-        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False))
-    from app.dashboard import create_app
-    application = create_app()
-    application.config["TESTING"] = True
-    application.config["WTF_CSRF_ENABLED"] = False
-    yield application
-    engine.dispose()
-    for name in [m for m in sys.modules if m.startswith(("app.dashboard", "app.scheduler", "app.auth"))]:
-        del sys.modules[name]
-
-
-def _mk_user(email, plan="pro", admin=False):
-    from app.database import SessionLocal
-    from app.auth import hashear_password
-    from app.models import User
-    with SessionLocal() as db:
-        u = User(email=email, password_hash=hashear_password("pass12345"),
-                 plan=plan, activo=True, is_admin=admin)
-        db.add(u)
-        db.commit()
-        return u.id
+from tests.helpers import mk_user as _mk_user  # noqa: E402
 
 
 def _login(c, email):
@@ -284,3 +244,37 @@ def test_create_admin_on_fresh_db_and_promote_existing(tmp_path):
     assert r.returncode == 0 and "plan=free" in r.stdout
     r = run("scripts/hacer_pro.py", "ad@test.com")
     assert "plan=pro" in r.stdout
+
+
+def test_etiqueta_plan_pro_prueba_y_free(app):
+    from datetime import datetime, timedelta
+    from app.auth import cargar_usuario
+    from app.database import SessionLocal
+    from app.models import UserConfig
+    pro = _mk_user("pp@test.com", plan="pro")
+    free = _mk_user("ff@test.com", plan="free")
+    trial = _mk_user("tt@test.com", plan="free")
+    with SessionLocal() as db:
+        db.add(UserConfig(user_id=trial, trial_pro_hasta=datetime.utcnow() + timedelta(days=10)))
+        db.commit()
+    assert cargar_usuario(str(pro)).etiqueta_plan == "PRO"
+    assert cargar_usuario(str(free)).etiqueta_plan == "FREE" and not cargar_usuario(str(free)).es_pro
+    u = cargar_usuario(str(trial))
+    assert u.es_pro and u.etiqueta_plan.startswith("PRO (prueba hasta")
+
+
+def test_sqlite_nueva_queda_en_head_y_reinicio_limpio(tmp_path):
+    """BD SQLite nueva → stamp head; 2º arranque sin 'table already exists' (antes quedaba en 001)."""
+    import subprocess, sys, os
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, DATABASE_URL=f"sqlite:///{tmp_path}/n.db", SECRET_KEY="x" * 40,
+               FERNET_KEY="nxnwbct6-gajdCxxUTPWtgAdrdQhtErWQkERhrABPpg=")
+    code = "import logging;logging.basicConfig(level=logging.WARNING);from app.database import init_db;init_db()"
+    for _ in range(2):
+        r = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "already exists" not in r.stderr, r.stderr[-400:]
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    import sqlite3
+    head = ScriptDirectory.from_config(Config(os.path.join(root, "alembic.ini"))).get_current_head()
+    assert sqlite3.connect(f"{tmp_path}/n.db").execute("select version_num from alembic_version").fetchone()[0] == head

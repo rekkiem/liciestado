@@ -1,6 +1,6 @@
 # Makefile — LiciEstado. Uso: make <target>
 .DEFAULT_GOAL := help
-.PHONY: help install test lint run run-once docker-up docker-down docker-logs prod-up prod-logs backup clean
+.PHONY: help install test lint verify run run-once docker-up docker-down docker-logs prod-up prod-logs backup clean
 
 VENV := .venv
 PY   := $(VENV)/bin/python
@@ -20,6 +20,9 @@ test: ## Ejecuta la suite pytest (SQLite en memoria)
 
 lint: ## pyflakes (igual que CI)
 	$(PY) -m pyflakes app main.py config.py tests scripts
+
+verify: ## Lint + tests + verificación del MVP (añade ARGS="--api --smtp")
+	./scripts/probar_todo.sh $(ARGS)
 
 run: ## Servidor local (scheduler + workers + web)
 	$(PY) main.py

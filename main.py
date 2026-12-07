@@ -56,7 +56,7 @@ def create_admin(email: str, password: str):
 def run_server():
     logger.info("=== LiciEstado v1.0 iniciando ===")
     logger.info("BD: %s", redact_db_url(settings.DATABASE_URL))
-    logger.info("Scheduler: %02d:%02d (%s)", settings.SCHEDULER_HOUR, settings.SCHEDULER_MINUTE, settings.TIMEZONE)
+    logger.info("Scheduler: horas %s (%s)", settings.scheduler_hours, settings.TIMEZONE)
 
     init_db()
     logger.info("BD inicializada.")

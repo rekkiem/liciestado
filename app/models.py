@@ -65,6 +65,21 @@ class User(UserMixin, Base):
         return hasta > datetime.now(timezone.utc)
 
     @property
+    def trial_hasta(self) -> Optional[datetime]:
+        """Fin de la prueba Pro (None si no hay o si ya es Pro de pago)."""
+        cfg = self.__dict__.get("config", None)
+        return getattr(cfg, "trial_pro_hasta", None) if cfg is not None else None
+
+    @property
+    def etiqueta_plan(self) -> str:
+        """Texto para la UI: PRO · PRO (prueba hasta dd-mm) · FREE."""
+        if self.plan in ("pro", "enterprise"):
+            return self.plan.upper()
+        if self.es_pro and self.trial_hasta:
+            return f"PRO (prueba hasta {self.trial_hasta:%d-%m-%Y})"
+        return "FREE"
+
+    @property
     def limite_reglas(self) -> int:
         return 999 if self.es_pro else 3
 
